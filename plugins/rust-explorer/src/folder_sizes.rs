@@ -43,6 +43,10 @@ fn local(path: &Path) -> bool {
 }
 
 fn walk(path: &Path, stale: impl Fn() -> bool) -> Option<FolderTotal> {
+    walk_reading(path, stale, |dir| fs::read_dir(dir))
+}
+
+fn walk_reading(path: &Path, stale: impl Fn() -> bool, read: impl Fn(&Path) -> std::io::Result<fs::ReadDir>) -> Option<FolderTotal> {
     const REPARSE_POINT: u32 = 0x400;
     let root = fs::symlink_metadata(path).ok()?;
     if root.file_attributes() & REPARSE_POINT != 0 { return None; }
@@ -50,7 +54,7 @@ fn walk(path: &Path, stale: impl Fn() -> bool) -> Option<FolderTotal> {
     let mut total = FolderTotal { bytes: 0, skipped: false };
     while let Some(dir) = dirs.pop() {
         if stale() { return None; }
-        let entries = match fs::read_dir(&dir) {
+        let entries = match read(&dir) {
             Ok(entries) => entries,
             Err(_) if dir == path => return None,
             Err(_) => { total.skipped = true; continue; }
@@ -203,4 +207,47 @@ pub(crate) unsafe fn handle_capacity(hwnd: HWND, raw: usize) {
     let right = in_pane(1, || ST.with_borrow(|p| p.list));
     unsafe { InvalidateRect(right, ptr::null(), 0); }
     unsafe { InvalidateRect(hwnd, ptr::null(), 0); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walk_skips_inaccessible_child_and_keeps_readable_bytes() {
+        let root = env::temp_dir().join(format!("rx-denied-test-{}", std::process::id()));
+        let denied = root.join("denied");
+        fs::create_dir_all(&denied).unwrap();
+        fs::write(root.join("readable"), [0; 23]).unwrap();
+        fs::write(denied.join("not-counted"), [0; 60]).unwrap();
+        let total = walk_reading(&root, || false, |dir| {
+            if dir == denied {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                fs::read_dir(dir)
+            }
+        });
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(total, Some(FolderTotal { bytes: 23, skipped: true }));
+    }
+
+    #[test]
+    fn walk_skips_junction_without_counting_target_bytes() {
+        let root = env::temp_dir().join(format!("rx-junction-test-{}", std::process::id()));
+        let tree = root.join("tree");
+        let outside = root.join("outside");
+        let junction = tree.join("junction");
+        fs::create_dir_all(&tree).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(tree.join("readable"), [0; 17]).unwrap();
+        fs::write(outside.join("not-counted"), [0; 99]).unwrap();
+        // A directory junction is a real reparse point and does not require symlink privileges.
+        let output = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"]).arg(&junction).arg(&outside).output().unwrap();
+        let result = if output.status.success() { walk(&tree, || false) } else { None };
+        if output.status.success() { fs::remove_dir(&junction).unwrap(); }
+        fs::remove_dir_all(&root).unwrap();
+        assert!(output.status.success());
+        assert_eq!(result, Some(FolderTotal { bytes: 17, skipped: false }));
+    }
 }

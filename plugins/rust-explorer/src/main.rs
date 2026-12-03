@@ -257,15 +257,22 @@ fn row(name: String, m: Option<&fs::Metadata>) -> Row {
 
 /// Keep folders together before files, then compare within each group.
 fn sort_rows(rows: &mut [Row], col: usize, asc: bool) {
-    let key = |r: &Row| r.name.rsplit('\\').next().unwrap_or("").to_lowercase();
     let mixed = col != 1 && !desk() && mixed_marker().exists();
+    sort_rows_by(rows, col, asc, mixed);
+    // Keep date groups contiguous without putting a newer file ahead of an older folder.
+    if group_on() {
+        bucket_refresh();
+        rows.sort_by_cached_key(|r| (col == 1 && !r.dir, bucket(r.time)));
+    }
+}
+
+fn sort_rows_by(rows: &mut [Row], col: usize, asc: bool, mixed: bool) {
+    let key = |r: &Row| r.name.rsplit('\\').next().unwrap_or("").to_lowercase();
     rows.sort_by(|a, b| {
         let o = match col { 1 => a.time.cmp(&b.time), 2 => type_text(&a.name, a.dir).cmp(&type_text(&b.name, b.dir)), 3 => a.size.cmp(&b.size), _ => key(a).cmp(&key(b)) };
         let dirs = if mixed { std::cmp::Ordering::Equal } else { (!a.dir).cmp(&!b.dir) };
         dirs.then(if asc { o } else { o.reverse() }).then_with(|| key(a).cmp(&key(b)))
     });
-    // grouped by date: the groups are contiguous (the stable sort keeps the order above inside each one)
-    if group_on() { bucket_refresh(); rows.sort_by_cached_key(|r| bucket(r.time)); }
 }
 
 // ---------- grouping by date ("Group by date" in the folder's menu): Today, Yesterday, Earlier this week, ... ----------

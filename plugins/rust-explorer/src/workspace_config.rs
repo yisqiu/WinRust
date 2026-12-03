@@ -166,3 +166,36 @@ pub(crate) fn flush_history() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn visit(path: impl Into<PathBuf>, at: i64) -> Visit { Visit { path: path.into(), at } }
+
+    #[test]
+    fn history_uses_newest_case_insensitive_visit_and_caps_at_forty() {
+        let mut rows = (0..40).map(|i| visit(format!("C:/目录/{i:02}"), i)).collect();
+        merge_visits(&mut rows, [visit("c:/目录/39", 100), visit("C:/新增", 41)]);
+        assert_eq!(rows.len(), 40);
+        assert_eq!(rows[0].path, Path::new("c:/目录/39"));
+        assert_eq!(rows[1].path, Path::new("C:/新增"));
+        assert!(!rows.iter().any(|v| v.at == 39 || v.at == 0));
+    }
+
+    #[test]
+    fn old_preferences_and_history_migrate_once_into_workspace_config() {
+        let root = env::temp_dir().join(format!("rx-config-test-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("rail-width.txt"), "112").unwrap();
+        fs::write(root.join("rail-colors.txt"), "history\t5\nshortcut:1\t3").unwrap();
+        fs::write(root.join("folder-history.txt"), "C:/甲\nc:/乙\nc:/甲").unwrap();
+        change(&root, |_| {}).unwrap();
+        fs::write(root.join("rail-width.txt"), "24").unwrap();
+        let config = read(&root).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(config.settings["rail-width.txt"], "112");
+        assert_eq!(config.settings["rail-colors.txt"], "history\t5\nshortcut:1\t3");
+        assert_eq!(config.history.into_iter().map(|v| v.path).collect::<Vec<_>>(), [PathBuf::from("C:/甲"), PathBuf::from("c:/乙")]);
+    }
+}

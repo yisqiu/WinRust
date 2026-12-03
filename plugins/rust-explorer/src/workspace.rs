@@ -532,31 +532,39 @@ unsafe fn favorite_geometry(hwnd: HWND, width: i32) -> (Vec<RECT>, i32) {
     let gap = ui::sc(5);
     let base = ui::sc(28);
     let pad = ui::sc(37);
-    let (mut x, mut y, mut line) = (0, gap, base);
-    let rects = names.into_iter().map(|name| {
+    let items = names.into_iter().map(|name| {
         let mut size: RECT = std::mem::zeroed();
         let title = w(&name);
         DrawTextW(dc, title.as_ptr(), -1, &mut size, DT_CALCRECT | DT_NOPREFIX);
         let natural = size.right + pad;
         let item_w = natural.min(width.max(1)).max(1);
-        if x > 0 && x + item_w > width {
-            x = 0;
-            y += line + gap;
-            line = base;
-        }
         let height = if natural > width {
             let mut rect = RECT { left: 0, top: 0, right: (item_w - pad).max(1), bottom: 0 };
             DrawTextW(dc, title.as_ptr(), -1, &mut rect, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
             (rect.bottom + ui::sc(11)).max(base)
         } else { base };
-        let r = RECT { left: x, top: y, right: x + item_w, bottom: y + height };
-        line = line.max(height);
-        x += item_w + gap;
-        r
-    }).collect();
+        (item_w, height)
+    });
+    let geometry = layout_favorites(width, gap, base, items);
     SelectObject(dc, old);
     DeleteObject(font as _);
     ReleaseDC(hwnd, dc);
+    geometry
+}
+
+fn layout_favorites(width: i32, gap: i32, base: i32, items: impl IntoIterator<Item = (i32, i32)>) -> (Vec<RECT>, i32) {
+    let (mut x, mut y, mut line) = (0, gap, base);
+    let rects = items.into_iter().map(|(item_w, height)| {
+        if x > 0 && x + item_w > width {
+            x = 0;
+            y += line + gap;
+            line = base;
+        }
+        let rect = RECT { left: x, top: y, right: x + item_w, bottom: y + height };
+        line = line.max(height);
+        x += item_w + gap;
+        rect
+    }).collect();
     (rects, y + line + gap)
 }
 
@@ -720,15 +728,19 @@ pub unsafe fn start_type(h: HWND, pane: usize, c: WPARAM) -> bool {
     true
 }
 
-fn matches_terms(name: &str, query: &str) -> bool {
+fn filter_terms(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
+fn matches_terms(name: &str, terms: &[String]) -> bool {
     let name = name.to_lowercase();
-    query.split_whitespace().all(|term| name.contains(term))
+    terms.iter().all(|term| name.contains(term))
 }
 
 unsafe fn apply_typed_filter(pane: usize, query: &str) {
     let Some(mut rows) = in_pane(pane, || ST.with_borrow(|p| p.filter_rows.clone())) else { return };
-    let query = query.to_lowercase();
-    if !query.trim().is_empty() { rows.retain(|r| !r.hdr && matches_terms(&r.name, &query)); }
+    let terms = filter_terms(query);
+    if !terms.is_empty() { rows.retain(|r| !r.hdr && matches_terms(&r.name, &terms)); }
     in_pane(pane, || {
         folder_sizes::populate(&cur_dir(), &mut rows);
         let n = rows.len();
@@ -774,8 +786,10 @@ unsafe fn select_filtered(pane: usize) {
     }
 }
 
+fn configured_sort(value: Option<&str>) -> (usize, bool) { value.and_then(parse_sort).unwrap_or((1, false)) }
+
 pub fn default_sort() -> (usize, bool) {
-    pref("default-sort.txt").as_deref().and_then(parse_sort).unwrap_or((1, false))
+    configured_sort(pref("default-sort.txt").as_deref())
 }
 
 pub unsafe fn set_default_sort(h: HWND, col: usize, asc: bool) {
@@ -1286,4 +1300,39 @@ pub unsafe fn sys_key(h: HWND, control: HWND, key: usize) -> bool {
     let action = match key { 0x25 => 1, 0x27 => 2, 0x0d => 3, 0x26 => 4, _ => return false };
     PostMessageW(h, WM_NAV, action | (1 << 16), 0);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_terms_ignores_case_and_requires_every_term() {
+        assert!(matches_terms("项目REPORT-甲方.xlsx", &filter_terms("甲方  report")));
+        assert!(matches_terms("Àrchive 2026", &filter_terms("2026 ÀRCH")));
+        assert!(!matches_terms("项目REPORT-甲方.xlsx", &filter_terms("report 乙方")));
+        assert!(matches_terms("任意名称", &filter_terms("  ")));
+    }
+
+    #[test]
+    fn default_modified_sort_places_folders_first_and_newest_first_within_each_group() {
+        let mut rows = [
+            Row { name: "file_new".into(), dir: false, time: 9, size: 0, icon: -1, thumb: -2, hdr: false },
+            Row { name: "dir_old".into(), dir: true, time: 1, size: 0, icon: -1, thumb: -2, hdr: false },
+            Row { name: "file_old".into(), dir: false, time: 7, size: 0, icon: -1, thumb: -2, hdr: false },
+            Row { name: "dir_new".into(), dir: true, time: 3, size: 0, icon: -1, thumb: -2, hdr: false },
+        ];
+        let (col, asc) = configured_sort(None);
+        assert_eq!((col, asc), (1, false));
+        sort_rows_by(&mut rows, col, asc, false);
+        assert_eq!(rows.map(|row| row.name), ["dir_new", "dir_old", "file_new", "file_old"]);
+    }
+
+    #[test]
+    fn favorite_geometry_wraps_left_and_uses_tallest_item_as_row_height() {
+        let (rects, height) = layout_favorites(120, 5, 28, [(55, 28), (60, 47), (30, 28), (80, 28)]);
+        let coords: Vec<_> = rects.iter().map(|r| (r.left, r.top, r.right, r.bottom)).collect();
+        assert_eq!(coords, [(0, 5, 55, 33), (60, 5, 120, 52), (0, 57, 30, 85), (35, 57, 115, 85)]);
+        assert_eq!(height, 90);
+    }
 }
