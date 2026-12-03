@@ -57,7 +57,7 @@ struct Workspace {
     rail_hot: Option<usize>,
     rail_colors: std::collections::BTreeMap<String, usize>,
     drives: Vec<PathBuf>,
-    visits: Vec<PathBuf>,
+    visits: Vec<workspace_config::Visit>,
     resizing: Option<(i32, i32)>,
 }
 
@@ -71,17 +71,10 @@ fn update<T>(f: impl FnOnce(&mut Workspace) -> T) -> Option<T> {
     WORK.with_borrow_mut(|w| w.as_mut().map(f))
 }
 
-pub fn pref(key: &str) -> Option<String> {
-    fs::read_to_string(place_file().with_file_name(key)).ok()
-}
+pub(crate) use workspace_config::preference as pref;
 
 pub unsafe fn save_pref(h: HWND, key: &str, value: &str) -> bool {
-    let path = place_file().with_file_name(key);
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let result = fs::create_dir_all(path.parent().unwrap()).and_then(|_| fs::write(&temp, value))
-        .and_then(|_| fs::rename(&temp, &path));
-    if let Err(err) = result {
-        let _ = fs::remove_file(temp);
+    if let Err(err) = workspace_config::save_preference(key, value) {
         warn(h, &format!("无法保存界面设置：{err}"));
         return false;
     }
@@ -294,8 +287,7 @@ pub unsafe fn init(h: HWND, dir: PathBuf) {
         let value = value.parse::<usize>().ok()?;
         (value > 0 && value < RAIL_COLORS.len()).then(|| (key.to_owned(), value))
     }).collect();
-    let visits = pref("folder-history.txt").unwrap_or_default().lines()
-        .filter(|s| !s.is_empty()).take(40).map(PathBuf::from).collect();
+    let visits = workspace_config::visits();
     let width_dip = pref("rail-width.txt").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(64).clamp(24, 240);
     let left_chrome = ST.with_borrow(|st| st.tab);
     let type_edits = [left_chrome, chrome].map(|bar| {
@@ -849,18 +841,9 @@ unsafe fn refresh_rail() {
 
 pub fn record_visit(dir: &Path) {
     if is_pc(dir) || !dir.is_absolute() || desk() { return; }
-    let Some(Some((rail, contents))) = update(|w| {
-        let same = |p: &Path| p.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy());
-        if w.visits.first().is_some_and(|p| same(p)) { return None; }
-        w.visits.retain(|p| !same(p));
-        w.visits.insert(0, dir.to_path_buf());
-        w.visits.truncate(40);
-        let contents = w.visits.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\n");
-        Some((w.bars[0], contents))
-    }) else { return };
-    unsafe {
-        save_pref(GetParent(rail), "folder-history.txt", &contents);
-        refresh_rail();
+    let visit = workspace_config::Visit::new(dir.to_owned());
+    if update(|w| workspace_config::merge_visits(&mut w.visits, [visit.clone()])).is_some() {
+        workspace_config::queue_visit(visit);
     }
 }
 
@@ -963,7 +946,7 @@ pub unsafe fn open_history_path(h: HWND, path: PathBuf) {
 
 unsafe fn open_shortcut(h: HWND, shelf: usize, row: usize, right: bool) {
     if shelf == 0 && with(|w| matches!(w.rail_rows.get(row), Some(RailRow::History))).unwrap_or(false) {
-        if let Some((rail, paths)) = with(|w| (w.bars[0], w.visits.clone())) {
+        if let Some((rail, paths)) = with(|w| (w.bars[0], w.visits.iter().map(|v| v.path.clone()).collect())) {
             rail_history::show(h, rail, row, paths);
         }
         return;
@@ -1253,16 +1236,14 @@ unsafe fn reorder_at(h: HWND, shelf: usize, row: usize, pt: POINT) {
 pub fn cancel_drag() { update(|w| w.drag = None); }
 
 pub fn shelf_of(list: HWND) -> Option<usize> { with(|w| w.bars.iter().position(|&bar| bar == list)).flatten() }
-pub fn drag_accepts(paths: &[PathBuf]) -> bool { paths.iter().any(|path| path.is_dir()) }
 
 pub fn is_right(list: HWND) -> bool { with(|w| w.right == list).unwrap_or(false) }
 
-pub unsafe fn add_drop(h: HWND, shelf: usize, paths: &[PathBuf], x: i32, y: i32) {
+pub unsafe fn add_drop(h: HWND, shelf: usize, dirs: &[PathBuf], x: i32, y: i32) {
     let Some(list) = with(|w| w.bars[shelf]) else { return };
     let (row, _) = hit_shelf(list, shelf, POINT { x, y });
     let parent = row.and_then(|row| shortcut(shelf, row)).filter(|s| s.path.is_none()).map(|s| s.id);
-    let dirs: Vec<_> = paths.iter().filter(|p| p.is_dir()).cloned().collect();
-    if !dirs.is_empty() { add_items(h, shelf, &dirs, false, parent); }
+    if !dirs.is_empty() { add_items(h, shelf, dirs, false, parent); }
 }
 
 pub unsafe fn key(h: HWND, control: HWND, key: usize) -> bool {

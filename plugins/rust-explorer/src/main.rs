@@ -23,6 +23,7 @@ use winrust_common::{t, tf};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::{GetStockObject, InvalidateRect, ScreenToClient}, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL}, Shell::*, WindowsAndMessaging::*}};
 
 mod workspace;
+mod workspace_config;
 mod rail_history;
 mod desktop_background;
 mod folder_sizes;
@@ -1676,7 +1677,7 @@ mod sh {
 
         unsafe fn offer(&self, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) {
             if super::workspace::shelf_of(self.own as _).is_some() {
-                unsafe { *e = if super::workspace::drag_accepts(&self.dragged.borrow()) { DROPEFFECT_COPY } else { DROPEFFECT_NONE }; }
+                unsafe { *e = if !self.dragged.borrow().is_empty() { DROPEFFECT_COPY } else { DROPEFFECT_NONE }; }
                 return;
             }
             let to = self.target(pt);
@@ -1693,7 +1694,9 @@ mod sh {
 
     impl IDropTarget_Impl for DropT_Impl {
         fn DragEnter(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
-            *self.dragged.borrow_mut() = o.ok().and_then(hdrop_paths).unwrap_or_default();
+            let mut paths = o.ok().and_then(hdrop_paths).unwrap_or_default();
+            if super::workspace::shelf_of(self.own as _).is_some() { paths.retain(|path| path.is_dir()); }
+            *self.dragged.borrow_mut() = paths;
             unsafe { self.offer(k, pt, e) };
             Ok(())
         }
@@ -1703,14 +1706,15 @@ mod sh {
         }
         fn DragLeave(&self) -> Result<()> {
             if super::workspace::shelf_of(self.own as _).is_none() { self.unlight(); }
+            self.dragged.borrow_mut().clear();
             Ok(())
         }
         fn Drop(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
             if let Some(shelf) = super::workspace::shelf_of(self.own as _) {
-                let paths = hdrop_paths(o.ok()?)?;
+                let paths = std::mem::take(&mut *self.dragged.borrow_mut());
                 unsafe {
                     super::workspace::add_drop(self.main as _, shelf, &paths, pt.x, pt.y);
-                    *e = DROPEFFECT_COPY;
+                    *e = if paths.is_empty() { DROPEFFECT_NONE } else { DROPEFFECT_COPY };
                 }
                 return Ok(());
             }
@@ -2634,7 +2638,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             // Alt+F4 on the desktop or its icon list (Windows passes it up to us) ends up here. Like Explorer's desktop it
             // offers to shut down; DefWindowProcW would destroy the desktop, wallpaper and icons included (#189)
             WM_CLOSE if desk() => { power::ask(); 0 }
-            WM_DESTROY => { if !desk() { save_place(h); } shellwin::revoke(); PostQuitMessage(0); 0 }
+            WM_DESTROY => { if !desk() { workspace_config::flush_history(); save_place(h); } shellwin::revoke(); PostQuitMessage(0); 0 }
             _ => DefWindowProcW(h, m, wp, lp),
         }
     }
@@ -2675,6 +2679,7 @@ fn main() {
         }
         return;
     }
+    workspace_config::migrate();
     sh::init();
     unsafe {
         SetProcessDPIAware(); // sharp text at any scaling; every size below goes through ui::sc
