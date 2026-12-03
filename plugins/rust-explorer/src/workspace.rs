@@ -262,7 +262,7 @@ unsafe fn child(parent: HWND, class: &str, label: &str, style: u32, id: usize) -
 
 pub unsafe fn init(h: HWND, dir: PathBuf) {
     let right = child(h, "SysListView32", "", WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHAREIMAGELISTS | LVS_EDITLABELS, 0);
-    put(right, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
+    put(right, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP) as isize);
     col(right, 0, "名称", ui::sc(270), false);
     col(right, 1, "修改日期", ui::sc(100), false);
     col(right, 2, "类型", 0, false);
@@ -1073,7 +1073,7 @@ unsafe fn right_action(h: HWND, action: usize) {
     match action {
         RIGHT_GO => { SendMessageW(h, WM_GO, 13 | (1 << 16), 0); }
         RIGHT_UP => { SendMessageW(h, ui::WM_UI, 6 | (1 << 16), 0); }
-        _ => in_pane(1, || reload(h)),
+        _ => in_pane(1, || refresh_folder(h)),
     }
 }
 

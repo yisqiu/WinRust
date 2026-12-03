@@ -1051,6 +1051,11 @@ fn reset_thumbs() {
 }
 
 fn reload(h: HWND) { load(h, cur_dir()); }
+fn refresh_folder(h: HWND) {
+    let dir = cur_dir();
+    folder_sizes::invalidate_children(&dir);
+    load(h, dir);
+}
 
 /// (list, current dir, full paths of the selected rows)
 fn selected() -> (HWND, PathBuf, Vec<PathBuf>) {
@@ -2195,6 +2200,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     watch_desktop(h as isize);
                     SetTimer(h, 7, 2000, None); // live wallpaper on / off (desk::check_live)
                 } else {
+                    put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_INFOTIP as usize, LVS_EX_INFOTIP as isize);
                     let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 64, 64);
                     put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
                     put(list, LVM_SETICONSPACING, 0, ((THUMB as isize + 34) << 16) | (THUMB as isize + 24));
@@ -2295,7 +2301,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     4 => nav(h, true),
                     5 => nav(h, false),
                     6 => { if let Some(p) = up_from(&cur_dir()) { load(h, p) } }
-                    7 => { ui::nav_refresh(); reload(h) }
+                    7 => { ui::nav_refresh(); refresh_folder(h) }
                     8 => toggle_view(h),
                     9 => { workspace::start_type(h, PANE.get(), 0); },
                     10..=14 if !is_pc(&cur_dir()) => {
@@ -2354,6 +2360,21 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             let start = usize::try_from(f.iStart).unwrap_or(0);
                             (0..len).map(|k| (start + k) % len).find(|&i| !st.rows[i].hdr && st.rows[i].name.to_lowercase().starts_with(&q)).map_or(-1, |i| i as isize)
                         });
+                    }
+                    LVN_GETINFOTIPW if nm.hwndFrom == list && !desk() => {
+                        let tip = &*(lp as *const NMLVGETINFOTIPW);
+                        let value = ST.with(|p| {
+                            let p = p.try_borrow().ok()?;
+                            let r = p.rows.get(usize::try_from(tip.iItem).ok()?)?;
+                            if !r.dir || r.hdr { return None; }
+                            folder_sizes::details(&p.dir.join(&r.name), r.time)
+                        });
+                        if let Some(value) = value && tip.cchTextMax > 0 && !tip.pszText.is_null() {
+                            let text = w(&value);
+                            let length = (text.len() - 1).min(tip.cchTextMax as usize - 1);
+                            ptr::copy_nonoverlapping(text.as_ptr(), tip.pszText, length);
+                            *tip.pszText.add(length) = 0;
+                        }
                     }
                     LVN_GETDISPINFOW => {
                         let it = &mut (*(lp as *mut NMLVDISPINFOW)).item;
@@ -2500,7 +2521,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 SHOW_HIDDEN.fetch_xor(true, Relaxed);
                                 in_pane(1 - pane, || reload(h));
                             }
-                            0x74 => {} // F5: just the reload below
+                            0x74 => { refresh_folder(h); return 0; }
                             0x4D if ctrl => { toggle_view(h); return 0; } // Ctrl+M: details <-> thumbnails
                             0x54 if ctrl => tab_new(),
                             0x57 if ctrl => { tab_close(h); return 0; }

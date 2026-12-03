@@ -18,10 +18,16 @@ struct Job {
 
 pub(crate) struct Result {
     job: Job,
-    bytes: Option<u64>,
+    total: Option<FolderTotal>,
 }
 
-type Cache = HashMap<PathBuf, (u64, Option<u64>, Instant)>;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FolderTotal {
+    bytes: u64,
+    skipped: bool,
+}
+
+type Cache = HashMap<PathBuf, (u64, Option<FolderTotal>, Instant)>;
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(HashMap::new());
     static PENDING: RefCell<[HashSet<PathBuf>; 2]> = RefCell::new(Default::default());
@@ -36,24 +42,43 @@ fn local(path: &Path) -> bool {
     matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 5 | 6)
 }
 
-fn walk(path: &Path, stale: impl Fn() -> bool) -> Option<u64> {
-    const REPARSE: u32 = 0x400;
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_attributes() & REPARSE != 0 { return None; }
+fn walk(path: &Path, stale: impl Fn() -> bool) -> Option<FolderTotal> {
+    const REPARSE_POINT: u32 = 0x400;
+    let root = fs::symlink_metadata(path).ok()?;
+    if root.file_attributes() & REPARSE_POINT != 0 { return None; }
     let mut dirs = vec![path.to_owned()];
-    let mut bytes = 0u64;
+    let mut total = FolderTotal { bytes: 0, skipped: false };
     while let Some(dir) = dirs.pop() {
         if stale() { return None; }
-        for entry in fs::read_dir(dir).ok()? {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) if dir == path => return None,
+            Err(_) => { total.skipped = true; continue; }
+        };
+        for entry in entries {
             if stale() { return None; }
-            let entry = entry.ok()?;
-            let meta = entry.metadata().ok()?;
-            if meta.file_attributes() & REPARSE != 0 { continue; }
+            let Ok(entry) = entry else { total.skipped = true; continue; };
+            let Ok(meta) = entry.metadata() else { total.skipped = true; continue; };
+            if meta.file_attributes() & REPARSE_POINT != 0 { continue; }
             if meta.is_dir() { dirs.push(entry.path()); }
-            else { bytes = bytes.saturating_add(meta.len()); }
+            else { total.bytes = total.bytes.saturating_add(meta.len()); }
         }
     }
-    Some(bytes)
+    Some(total)
+}
+
+/// An explicit refresh must rescan immediate children even when only a deeper directory changed.
+pub(crate) fn invalidate_children(dir: &Path) {
+    CACHE.with_borrow_mut(|cache| cache.retain(|path, _| path.parent() != Some(dir)));
+}
+
+pub(crate) fn details(path: &Path, modified: u64) -> Option<String> {
+    let total = cached(path, modified).flatten()?;
+    Some(if total.skipped {
+        format!("已读取 {} 字节。部分项目无法读取，显示下限。", total.bytes)
+    } else {
+        format!("{} 字节", total.bytes)
+    })
 }
 
 pub(crate) fn new_listing(pane: usize) {
@@ -65,7 +90,10 @@ pub(crate) fn folder_text(hwnd: HWND, pane: usize, dir: &Path, name: &str, modif
     if is_pc(dir) || desk() || zipx::split_zip(dir).is_some() || sh::is_portable(dir) { return String::new(); }
     let path = dir.join(name);
     if let Some(value) = cached(&path, modified) {
-        return value.map(size_text).unwrap_or_else(|| "—".into());
+        return value.map(|total| {
+            let formatted = size_text(total.bytes);
+            if total.skipped { format!("≥{formatted}") } else { formatted }
+        }).unwrap_or_else(|| "—".into());
     }
     if PENDING.with_borrow_mut(|p| p[pane].insert(path.clone())) {
         let send = QUEUES[pane].get_or_init(|| {
@@ -75,10 +103,10 @@ pub(crate) fn folder_text(hwnd: HWND, pane: usize, dir: &Path, name: &str, modif
                 for job in rx {
                     let stale = || GENERATION[job.pane].load(Relaxed) != job.generation;
                     if stale() { continue; }
-                    let bytes = if local(&job.path) { walk(&job.path, &stale) } else { None };
+                    let total = if local(&job.path) { walk(&job.path, &stale) } else { None };
                     if stale() { continue; }
                     let hwnd = job.hwnd as HWND;
-                    let result = Box::into_raw(Box::new(Result { job, bytes }));
+                    let result = Box::into_raw(Box::new(Result { job, total }));
                     if unsafe { PostMessageW(hwnd, WM_DIRSIZE, result as usize, 0) } == 0 {
                         unsafe { drop(Box::from_raw(result)); }
                     }
@@ -91,29 +119,29 @@ pub(crate) fn folder_text(hwnd: HWND, pane: usize, dir: &Path, name: &str, modif
     "…".into()
 }
 
-fn cached(path: &Path, modified: u64) -> Option<Option<u64>> {
+fn cached(path: &Path, modified: u64) -> Option<Option<FolderTotal>> {
     CACHE.with_borrow(|cache| cache.get(path).filter(|(time, _, at)| *time == modified && at.elapsed() < Duration::from_secs(300)).map(|(_, n, _)| *n))
 }
 
 pub(crate) fn populate(dir: &Path, rows: &mut [Row]) {
     for row in rows.iter_mut().filter(|r| r.dir && !r.hdr) {
-        if let Some(Some(bytes)) = cached(&dir.join(&row.name), row.time) { row.size = bytes; }
+        if let Some(Some(total)) = cached(&dir.join(&row.name), row.time) { row.size = total.bytes; }
     }
 }
 
 pub(crate) unsafe fn handle(raw: usize) {
-    let Result { job, bytes } = unsafe { *Box::from_raw(raw as *mut Result) };
+    let Result { job, total } = unsafe { *Box::from_raw(raw as *mut Result) };
     if GENERATION[job.pane].load(Relaxed) != job.generation { return; }
     PENDING.with_borrow_mut(|p| { p[job.pane].remove(&job.path); });
     CACHE.with_borrow_mut(|c| {
         if c.len() >= 4096 { c.retain(|_, (_, _, at)| at.elapsed() < Duration::from_secs(300)); }
         if c.len() >= 4096 { c.clear(); }
-        c.insert(job.path.clone(), (job.modified, bytes, Instant::now()));
+        c.insert(job.path.clone(), (job.modified, total, Instant::now()));
     });
     let Some(name) = job.path.file_name().map(|s| s.to_string_lossy().into_owned()) else { return };
     let (list, entry) = in_pane(job.pane, || ST.with_borrow_mut(|st| {
         let item = st.rows.iter_mut().position(|r| {
-            if r.dir && r.name == name { if let Some(n) = bytes { r.size = n; } true } else { false }
+            if r.dir && r.name == name { if let Some(total) = total { r.size = total.bytes; } true } else { false }
         });
         (st.list, item)
     }));
