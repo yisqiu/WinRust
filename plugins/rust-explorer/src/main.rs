@@ -24,6 +24,7 @@ use windows_sys::Win32::{Foundation::*, Graphics::Gdi::{GetStockObject, Invalida
 
 mod workspace;
 mod rail_history;
+mod desktop_background;
 mod folder_sizes;
 mod zipx; // our own ZIP engine (deflate, inflate, container)
 mod jobs; // our own copier, ZIP packer, ZIP/7z unpacker (background, progress in the status line)
@@ -656,6 +657,7 @@ unsafe fn bg_menu(h: HWND) {
         menu::item(m, 9, "\u{E787}", t!("Упорядочить значки по дате", "Sort icons by date", ja: "日付順にアイコンを並べ替え", pt: "Classificar ícones por data", zh: "按日期排列图标"), false);
         menu::item(m, 10, "\u{E9D9}", t!("Упорядочить значки по размеру", "Sort icons by size", ja: "サイズ順にアイコンを並べ替え", pt: "Classificar ícones por tamanho", zh: "按大小排列图标"), false);
         menu::item(m, 11, "\u{E80A}", t!("Выровнять значки", "Arrange icons", ja: "アイコンの整列", pt: "Alinhar ícones", zh: "排列图标"), false);
+        desktop_background::wallpaper_menu(m);
         let sizes = CreatePopupMenu();
         for (id, size) in [(40usize, 75), (41, 85), (42, 100), (43, 125)] {
             menu::item(sizes, id, "\u{E8A9}", &format!("{size}%"), desktop_scale() == size);
@@ -672,6 +674,7 @@ unsafe fn bg_menu(h: HWND) {
     if disk.is_some() { menu::item(m, 6, "\u{EDA2}", t!("Занятое место (WinRust Disk)", "Disk usage (WinRust Disk)", ja: "ディスク使用量 (WinRust Disk)", pt: "Uso do disco (WinRust Disk)", zh: "磁盘占用（WinRust Disk）"), false); }
     menu::item(m, 5, "\u{E946}", t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性"), false);
     let id = menu::track(h, m);
+    if desk() && desktop_background::choose(h, id as usize) { return; }
     let dir = cur_dir();
     match id {
         7 => set_icons_hidden(!icons_hidden()),
@@ -1985,7 +1988,7 @@ mod desk {
         if WORKERW.get() != 0 && IsWindow(WORKERW.get() as HWND) != 0 { return; }
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(h, &mut r);
-        let ww = CreateWindowExW(0, w("WorkerW").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE, 0, 0, r.right, r.bottom, h, 0 as _, GetModuleHandleW(ptr::null()), ptr::null());
+        let ww = CreateWindowExW(0, w("WorkerW").as_ptr(), ptr::null(), WS_CHILD | if desktop_background::solid().is_none() { WS_VISIBLE } else { 0 }, 0, 0, r.right, r.bottom, h, 0 as _, GetModuleHandleW(ptr::null()), ptr::null());
         SetWindowPos(ww, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); // under the icon list
         WORKERW.set(ww as isize);
     }
@@ -1993,7 +1996,7 @@ mod desk {
     /// Every couple of seconds: a wallpaper window inside WorkerW = live mode on, none = back to the picture.
     pub unsafe fn check_live(list: HWND) {
         let ww = WORKERW.get() as HWND;
-        let live = !ww.is_null() && IsWindow(ww) != 0 && !GetWindow(ww, GW_CHILD).is_null();
+        let live = desktop_background::solid().is_none() && !ww.is_null() && IsWindow(ww) != 0 && !GetWindow(ww, GW_CHILD).is_null();
         if live == LIVE.replace(live) { return; }
         // the list stays "transparent" (its background is what the desktop paints: the key colour while live, see erase()),
         // so it keeps drawing the label shadows; the colour key then cuts the background out
@@ -2007,8 +2010,17 @@ mod desk {
         InvalidateRect(list, ptr::null(), 1);
     }
 
+    pub unsafe fn background_changed(h: HWND) {
+        use windows_sys::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW};
+        let ww = WORKERW.get() as HWND;
+        if !ww.is_null() { ShowWindow(ww, if desktop_background::solid().is_none() { SW_SHOWNA } else { SW_HIDE }); }
+        check_live(ST.with_borrow(|st| st.list));
+        RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+
     /// The desktop's background: the key colour while a live wallpaper shows through, else the picture. false = none to paint.
     pub unsafe fn erase(dc: HDC, h: HWND) -> bool {
+        if desktop_background::paint(dc, h) { return true; }
         let (bmp, cw, ch) = WALL.get();
         if LIVE.get() {
             let mut r: RECT = std::mem::zeroed();
