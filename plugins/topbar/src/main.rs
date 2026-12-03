@@ -300,6 +300,8 @@ thread_local! {
     static INET: Cell<bool> = const { Cell::new(true) }; // Windows sees a way to the internet (any adapter)
     static TICK: Cell<u32> = const { Cell::new(0) };
     static EP: RefCell<Option<IAudioEndpointVolume>> = const { RefCell::new(None) };
+    static AID_EDGE_MSG: Cell<u32> = const { Cell::new(0) };
+    static AID_ANCHOR_MSG: Cell<u32> = const { Cell::new(0) };
     static TB_MSG: Cell<u32> = const { Cell::new(0) }; // "TaskbarCreated"
     static SH_MSG: Cell<u32> = const { Cell::new(0) }; // "SHELLHOOK": window events for the shell (we are the shell hook window without explorer)
     static EXP_TRAY: Cell<HWND> = const { Cell::new(null_mut()) }; // explorer's taskbar we registered with
@@ -1499,6 +1501,35 @@ fn pin_of_other_exe(target: &str, args: &str, aumid: &str, exe: &str, id: &str) 
     !exe.is_empty() && unversioned(target) == unversioned(exe)
 }
 
+thread_local! {
+    static EDGE_APPS: RefCell<[String; 2]> = RefCell::new(read_edge_apps());
+}
+
+fn read_edge_apps() -> [String; 2] {
+    let mut rules = [String::new(), String::new()];
+    if let Ok(value) = std::fs::read_to_string(appdata_file("topbar-edge-apps.txt")) {
+        for (rule, line) in rules.iter_mut().zip(value.trim_start_matches('\u{feff}').lines()) {
+            *rule = line.trim().to_ascii_lowercase();
+        }
+    }
+    rules
+}
+
+fn edge_rank(button: &Btn, rules: &[String; 2]) -> u8 {
+    let classify = |path: &str| {
+        let exe = path.rsplit(['\\', '/']).next().unwrap_or("");
+        if exe.is_empty() { 1 }
+        else if exe.eq_ignore_ascii_case(&rules[0]) { 0 }
+        else if exe.eq_ignore_ascii_case(&rules[1]) { 2 }
+        else { 1 }
+    };
+    if let Some(&window) = button.wins.first() {
+        let rank = classify(&unsafe { exe_of(window) });
+        if rank != 1 { return rank; }
+    }
+    PINS.with_borrow(|pins| button.pin.and_then(|i| pins.get(i)).map_or(1, |pin| classify(&pin.target)))
+}
+
 fn refresh_buttons() {
     let mut wins: Vec<HWND> = Vec::new();
     unsafe { EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM) };
@@ -1550,6 +1581,11 @@ fn refresh_buttons() {
         order.retain(|key| keys.contains(key));
         for key in &keys { if !order.contains(key) { order.push(key.clone()); } }
         btns[1..].sort_by_key(|b| key_for_button(b).and_then(|key| order.iter().position(|x| *x == key)).unwrap_or(usize::MAX));
+    });
+    EDGE_APPS.with_borrow(|rules| {
+        if rules.iter().any(|rule| !rule.is_empty()) {
+            btns[1..].sort_by_cached_key(|b| edge_rank(b, rules));
+        }
     });
     BTNS.set(btns);
 }
@@ -3478,7 +3514,51 @@ unsafe fn appbar_new(hwnd: HWND) {
     EXP_TRAY.set(tray()[0]);
 }
 
+/// Convert the bar's drawing coordinates to physical screen pixels for external clients.
+unsafe fn aid_anchor(hwnd: HWND, field: WPARAM, start: i32, width: i32, free_left: i32, height: i32) -> LRESULT {
+    if IsWindowVisible(hwnd) == 0 || width <= 0 || height <= 0 {
+        return 0;
+    }
+    let (x, y) = match field {
+        0 => return 1,
+        1 | 2 => (start, 0),
+        3 => (start, height),
+        4 => (start + width, 0),
+        5 => (free_left.min(start), 0),
+        6 => return 2,
+        _ => return 0,
+    };
+    let mut point = POINT { x, y };
+    if ClientToScreen(hwnd, &mut point) == 0
+        || windows_sys::Win32::UI::HiDpi::LogicalToPhysicalPointForPerMonitorDPI(hwnd, &mut point) == 0
+    {
+        return 0;
+    }
+    if matches!(field, 2 | 3) { point.y as LRESULT } else { point.x as LRESULT }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg != 0 && msg == AID_EDGE_MSG.get() {
+        EDGE_APPS.set(read_edge_apps());
+        refresh_buttons();
+        InvalidateRect(hwnd, null(), 0);
+        second::invalidate();
+        return 1;
+    }
+    if msg != 0 && msg == AID_ANCHOR_MSG.get() {
+        let mut rect: RECT = zeroed();
+        if vert() || GetClientRect(hwnd, &mut rect) == 0 {
+            return 0;
+        }
+        let l = layout(rect.right);
+        let gear_end = l.gear_x + sc(GEAR_X.1);
+        let leading_end = if lead_count() > 0 && !i18n::style::start_left() {
+            l.start_x - l.gap
+        } else {
+            0
+        };
+        return aid_anchor(hwnd, wp, l.start_x, l.bw, gear_end.max(leading_end), rect.bottom);
+    }
     if msg != 0 && msg == SH_MSG.get() {
         if wp == 5 && lp != 0 {
             min_rect(lp as *mut ShellHookInfo, hwnd); // HSHELL_GETMINRECT
@@ -3750,6 +3830,8 @@ fn main() {
         let (mut gtok, mut gin): (usize, GdiplusStartupInput) = (0, zeroed());
         gin.GdiplusVersion = 1;
         GdiplusStartup(&mut gtok, &gin, null_mut()); // anti-aliased shapes; fill() falls back to GDI if this failed
+        AID_EDGE_MSG.set(RegisterWindowMessageW(wide("WinRust.AID.ReloadEdgeApps.v1").as_ptr()));
+        AID_ANCHOR_MSG.set(RegisterWindowMessageW(wide("WinRust.AID.StartAnchor.v1").as_ptr()));
         TB_MSG.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
         SH_MSG.set(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()));
         SetProcessDPIAware();

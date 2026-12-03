@@ -272,6 +272,17 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg != 0 && msg == AID_ANCHOR_MSG.get() {
+        let mut r: RECT = zeroed();
+        if GetClientRect(hwnd, &mut r) == 0 {
+            return 0;
+        }
+        let (start, width, n) = geometry(r.right);
+        if n == 0 {
+            return 0;
+        }
+        return aid_anchor(hwnd, wp, start, width, 0, r.bottom);
+    }
     let x = (lp & 0xffff) as i16 as i32;
     match msg {
         WM_PAINT => paint(hwnd),
