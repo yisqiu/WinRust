@@ -41,11 +41,15 @@ pub fn utf8_console() {
     }
 }
 
+/// The installed rust-explorer.
+pub fn file_manager() -> Option<PathBuf> {
+    std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe")).filter(|p| p.is_file())
+}
+
 /// "Show in folder": opens `path`'s folder with the file selected in the installed rust-explorer, else in Windows Explorer.
 pub fn reveal(path: &str) {
     use std::{os::windows::process::CommandExt, process::Command};
-    let rx = std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe")).filter(|p| p.is_file());
-    let _ = match rx {
+    let _ = match file_manager() {
         Some(rx) => Command::new(rx).raw_arg(format!("/select,\"{path}\"")).spawn(),
         None => Command::new("explorer.exe").raw_arg(format!("/select,\"{path}\"")).spawn(),
     };

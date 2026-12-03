@@ -119,16 +119,9 @@ fn from_self(work: &Path) -> Result<String, String> {
 /// A newer signed release than this one, found by the installer window (None until found, or when up to date).
 pub(crate) static NEWER: Mutex<Option<String>> = Mutex::new(None);
 
-/// This build's version, or the installed one when the auto-updater has put a newer one in (`v0.5.0`).
+/// This build's version. Not the installed one: an old WinRust.exe then called itself new and hid the update (#311).
 pub(crate) fn current() -> &'static str {
-    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    V.get_or_init(|| {
-        let own = format!("v{}", env!("CARGO_PKG_VERSION"));
-        match fs::read_to_string(home().join("version.txt")).map(|s| s.trim().to_string()) {
-            Ok(inst) if ver(&inst) > ver(&own) => inst,
-            _ => own,
-        }
-    })
+    concat!("v", env!("CARGO_PKG_VERSION"))
 }
 
 /// Asks GitHub for the latest signed manifest (only to compare versions, nothing is installed); remembers a newer one in `NEWER`.

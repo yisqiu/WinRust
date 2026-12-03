@@ -97,6 +97,28 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
     });
 }
 
+/// WM_COPYDATA (dwData 3) from Shell_NotifyIconGetRect: u32 magic, u32 op, size, pad, hWnd@16 uID@20 guid@24.
+/// Op 1 wants the icon's left / top, op 2 its width / height, packed in one LRESULT.
+fn icon_query(d: &[u8]) -> Option<(u32, isize, u32, [u8; 16])> {
+    let u = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+    (d.len() >= 40).then(|| (u(4), u(16) as i32 as isize, u(20), d[24..40].try_into().unwrap()))
+}
+
+/// Tauri's tray library drops a click when Windows cannot say where the icon is (#316). None = not one of ours.
+// shortcut: answers with a spot at the pointer (the click being handled), not the drawn slot
+unsafe fn icon_rect(d: &[u8]) -> Option<LRESULT> {
+    let (op, h, uid, guid) = icon_query(d)?;
+    let ours = TAPPS.with_borrow(|t| t.iter().any(|x| if guid != [0; 16] { x.guid == guid } else { x.hwnd as isize == h && x.uid == uid }));
+    if !ours {
+        return None;
+    }
+    let mut p: POINT = zeroed();
+    GetCursorPos(&mut p);
+    let s = sc(24);
+    let (a, b) = if op == 1 { (p.x - s / 2, p.y - s / 2) } else { (s, s) };
+    Some(((a as u32 & 0xffff) | (b as u32) << 16) as i32 as LRESULT)
+}
+
 /// What ITaskbarList asks of the task band, applied to `skip`: DeleteTab (HSHELL_WINDOWDESTROYED for a window that lives
 /// on) takes the window's button away, AddTab (HSHELL_WINDOWCREATED) gives it back. Closed windows are forgotten.
 /// true = the window's button comes or goes.
@@ -128,6 +150,11 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
         if c.dw == 1 && c.cb >= 964 {
             tray_msg(std::slice::from_raw_parts(c.p, c.cb as usize));
             return 1;
+        }
+        if c.dw == 3 && c.cb >= 40 {
+            if let Some(r) = icon_rect(std::slice::from_raw_parts(c.p, c.cb as usize)) {
+                return r;
+            }
         }
         // SHAppBarMessage (our own bar's work-area reservation, ABM_SETSTATE...) also goes to "Shell_TrayWnd": hand it to explorer's
         // with a timeout: a hung explorer must not freeze the bar
@@ -210,6 +237,15 @@ pub(crate) fn toggle_shown(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_an_icon_rect_query() {
+        // captured from Windows 11 26300
+        let mut d = vec![0x23, 0x34, 0x75, 0x34, 2, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0x10, 0x02, 0x36, 0, 7, 0, 0, 0];
+        assert!(icon_query(&d).is_none());
+        d.resize(40, 0);
+        assert_eq!(icon_query(&d), Some((2, 0x360210, 7, [0; 16])));
+    }
 
     #[test]
     fn delete_tab_hides_and_add_tab_brings_back() {

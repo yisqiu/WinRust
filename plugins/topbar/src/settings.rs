@@ -140,12 +140,20 @@ pub(crate) fn size_name(n: u8) -> &'static str {
 pub(crate) unsafe fn side_page() {
     use i18n::style::{self as st, Side};
     const SIDES: [Side; 4] = [Side::Bottom, Side::Top, Side::Left, Side::Right];
+    const DELAYS: [u32; 4] = [500, 1000, 2000, 5000];
     let mut items = vec![back()];
     for (k, &s) in SIDES.iter().enumerate() {
         let it = fly::MItem::new(side_name(s)).on(st::side() == s);
         items.push(if k == 0 { it.sep() } else { it });
     }
+    items.push(fly::MItem::head(t!("Прятать, если включено, через", "When hiding is on, hide after", ja: "自動的に隠すまでの時間", pt: "Com ocultação ativa, esconder após", zh: "启用隐藏时，延迟")));
+    let now = match crate::opt(Opt::HideDelay) { 0 => 2000, v => v };
+    items.extend(DELAYS.iter().map(|&ms| fly::MItem::new(tf!("{} с", "{} s", ja: "{} 秒", pt: "{} s", zh: "{} 秒", ms as f32 / 1000.0)).on(now == ms)));
     gear_page("\u{E8A1}", t!("Где панель", "Where the bar is", ja: "バーの位置", pt: "Onde fica a barra", zh: "任务栏位置"), t!("У какого края экрана", "Which edge of the screen", ja: "画面のどの端に置くか", pt: "Em qual borda da tela", zh: "位于屏幕哪一边"), items, |i| {
+        if let Some(&ms) = i.checked_sub(2 + SIDES.len()).and_then(|k| DELAYS.get(k)) {
+            crate::set_opt(Opt::HideDelay, if ms == 2000 { 0 } else { ms });
+            return side_page();
+        }
         let Some(&s) = i.checked_sub(1).and_then(|k| SIDES.get(k)) else { return style_menu() };
         st::set_side(s);
         relook(true);
@@ -157,15 +165,24 @@ pub(crate) unsafe fn side_page() {
 pub(crate) unsafe fn size_page() {
     use i18n::style as st;
     const ICONS: [u8; 6] = [50, 60, 70, 80, 90, 100];
+    const TEXT: [u32; 4] = [85, 100, 110, 125];
     let mut items = vec![back(), fly::MItem::head(t!("Панель", "Bar", ja: "バー", pt: "Barra", zh: "任务栏")).sep()];
     items.extend((0..3u8).map(|n| fly::MItem::new(size_name(n)).on(st::bar_size() == n)));
     items.push(fly::MItem::head(t!("Значки", "Icons", ja: "アイコン", pt: "Ícones", zh: "图标")));
     items.extend(ICONS.iter().map(|&v| fly::MItem::new(format!("{v} %")).on(st::icon_size() == v)));
+    items.push(fly::MItem::head(t!("Текст", "Text", ja: "文字", pt: "Texto", zh: "文字")));
+    let now = match crate::opt(Opt::FontPct) { 0 => 100, p => p };
+    items.extend(TEXT.iter().map(|&v| fly::MItem::new(format!("{v} %")).on(now == v)));
     gear_page("\u{E740}", t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小"), t!("Толщина панели и размер значков", "How thick the bar is and how big its icons are", ja: "バーの太さとアイコンの大きさ", pt: "Espessura da barra e tamanho dos ícones", zh: "任务栏粗细与图标大小"), items, |i| {
         match i {
             2..=4 => {
                 st::set_bar_size((i - 2) as u8);
                 relook(true);
+            }
+            _ if i > 6 + ICONS.len() => {
+                let Some(&v) = TEXT.get(i - 7 - ICONS.len()) else { return style_menu() };
+                crate::set_opt(Opt::FontPct, if v == 100 { 0 } else { v });
+                relook(false);
             }
             _ => {
                 let Some(&v) = i.checked_sub(6).and_then(|k| ICONS.get(k)) else { return style_menu() };
@@ -176,6 +193,10 @@ pub(crate) unsafe fn size_page() {
         }
         size_page();
     });
+}
+
+fn toggle(o: Opt) {
+    crate::set_opt(o, (crate::opt(o) == 0) as u32);
 }
 
 /// Where the buttons sit and which extra buttons the bar shows.
@@ -189,18 +210,27 @@ pub(crate) unsafe fn buttons_page() {
         fly::MItem::head(t!("Кнопка Пуск", "Start button", ja: "スタート ボタン", pt: "Botão Iniciar", zh: "开始按钮")),
         fly::MItem::new(t!("Вместе с кнопками программ", "With the app buttons", ja: "アプリのボタンと一緒", pt: "Junto com os botões dos aplicativos", zh: "与应用按钮在一起")).on(!st::start_left()),
         fly::MItem::new(t!("Отдельно, в самом углу", "On its own, in the corner", ja: "単独で隅に配置", pt: "Sozinho, no canto", zh: "单独放在角落")).on(st::start_left()),
+        fly::MItem::new(t!("Перед поиском и задачами", "Before Search and Task View", ja: "検索とタスク ビューの前", pt: "Antes da Pesquisa e da Visão de Tarefas", zh: "在搜索和任务视图之前")).on(crate::opt(Opt::StartFirst) != 0),
         fly::MItem::head(t!("Ещё", "Extra", ja: "その他", pt: "Extras", zh: "其他")),
         fly::MItem::new(t!("Кнопки перезагрузки и выключения", "Restart and shut down buttons", ja: "再起動とシャットダウンのボタン", pt: "Botões de reiniciar e desligar", zh: "重启和关机按钮")).on(crate::power_shown()),
-        fly::MItem::new(t!("Поиск", "Search", ja: "検索", pt: "Pesquisa", zh: "搜索")).on(crate::leading_shown(crate::SEARCH)),
-        fly::MItem::new(t!("Представление задач", "Task View", ja: "タスク ビュー", pt: "Visão de Tarefas", zh: "任务视图")).on(crate::leading_shown(crate::TASKVIEW)),
+        fly::MItem::new(t!("Сенсорная клавиатура", "Touch keyboard", ja: "タッチ キーボード", pt: "Teclado virtual", zh: "触摸键盘")).on(crate::opt(Opt::Keyboard) != 0),
+        fly::MItem::new(t!("Поиск", "Search", ja: "検索", pt: "Pesquisa", zh: "搜索")).on(crate::opt(Opt::NoSearch) == 0),
+        fly::MItem::new(t!("Представление задач", "Task View", ja: "タスク ビュー", pt: "Visão de Tarefas", zh: "任务视图")).on(crate::opt(Opt::NoTaskView) == 0),
+        // the settings stay one right click on the bar away
+        fly::MItem::new(t!("Шестерёнка", "Settings gear", ja: "設定の歯車", pt: "Engrenagem", zh: "设置齿轮")).hint(t!("есть по ПКМ", "also on right-click", ja: "右クリックでも可", pt: "também no botão direito", zh: "右键也可打开")).on(crate::opt(Opt::NoGear) == 0),
+        fly::MItem::new(t!("Широкое поле поиска", "Wide search field", ja: "幅の広い検索ボックス", pt: "Campo de pesquisa largo", zh: "宽搜索框")).on(crate::opt(Opt::SearchPill) != 0),
     ];
     gear_page("\u{E8A9}", t!("Кнопки на панели", "Buttons on the bar", ja: "バーのボタン", pt: "Botões na barra", zh: "任务栏按钮"), t!("Где они стоят и какие видны", "Where they sit and which are shown", ja: "ボタンの位置と表示するもの", pt: "Onde ficam e quais aparecem", zh: "按钮的位置以及显示哪些"), items, |i| {
         match i {
             2 | 3 => st::set_align_left(i == 3),
             5 | 6 => st::set_start_left(i == 6),
-            8 => crate::set_power_shown(!crate::power_shown()),
-            9 => crate::toggle_leading(crate::SEARCH),
-            10 => crate::toggle_leading(crate::TASKVIEW),
+            7 => toggle(Opt::StartFirst),
+            9 => crate::set_power_shown(!crate::power_shown()),
+            10 => toggle(Opt::Keyboard),
+            11 => toggle(Opt::NoSearch),
+            12 => toggle(Opt::NoTaskView),
+            13 => toggle(Opt::NoGear),
+            14 => toggle(Opt::SearchPill),
             _ => return style_menu(),
         }
         relook(true);
@@ -219,6 +249,9 @@ pub(crate) unsafe fn windows_page() {
         fly::MItem::head(t!("Несколько мониторов", "Several monitors", ja: "複数のモニター", pt: "Vários monitores", zh: "多显示器")),
         fly::MItem::new(t!("Панель на каждом мониторе", "A bar on every monitor", ja: "すべてのモニターにバー", pt: "Uma barra em cada monitor", zh: "每个显示器都有任务栏")).on(second::enabled()),
         fly::MItem::new(t!("Alt+Tab показывает окна только своего монитора", "Alt+Tab shows only the windows of its monitor", ja: "Alt+Tab はそのモニターのウィンドウだけを表示", pt: "Alt+Tab mostra só as janelas do próprio monitor", zh: "Alt+Tab 只显示本显示器上的窗口")).on(st::alttab_per_monitor()),
+        fly::MItem::new(t!("Крупные карточки Alt+Tab", "Large Alt+Tab cards", ja: "Alt+Tab のカードを大きく", pt: "Cartões grandes no Alt+Tab", zh: "Alt+Tab 大卡片")).on(crate::opt(Opt::BigAltTab) != 0),
+        fly::MItem::head(t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知")),
+        fly::MItem::new(t!("Всплывают у часов (без Проводника)", "Pop up by the clock (without Explorer)", ja: "時計のそばに表示 (エクスプローラーなし)", pt: "Aparecem perto do relógio (sem o Explorer)", zh: "在时钟旁弹出（无资源管理器时）")).on(crate::opt(Opt::NoToasts) == 0),
     ];
     gear_page("\u{E7F4}", t!("Окна и мониторы", "Windows and monitors", ja: "ウィンドウとモニター", pt: "Janelas e monitores", zh: "窗口与显示器"), t!("Как ведут себя окна", "How windows behave", ja: "ウィンドウの動作", pt: "Como as janelas se comportam", zh: "窗口的行为"), items, |i| {
         match i {
@@ -229,6 +262,8 @@ pub(crate) unsafe fn windows_page() {
                 relook(true);
             }
             6 => st::set_alttab_per_monitor(!st::alttab_per_monitor()),
+            7 => toggle(Opt::BigAltTab),
+            9 => toggle(Opt::NoToasts),
             _ => return style_menu(),
         }
         windows_page();
@@ -352,6 +387,7 @@ pub(crate) unsafe fn reset_page() {
     gear_page("\u{E777}", t!("Сбросить всё?", "Reset everything?", ja: "すべてをリセットしますか?", pt: "Restaurar tudo?", zh: "全部重置？"), t!("Тема, цвета, панель. Сохранённые виды останутся", "Theme, colors, bar. Saved looks stay", ja: "テーマ、色、バー。保存した外観は残ります", pt: "Tema, cores, barra. As aparências salvas permanecem", zh: "主题、颜色、任务栏。已保存的外观保留"), items, |i| {
         if i == 0 {
             i18n::style::reset_all();
+            crate::OPTS.iter().for_each(|o| crate::set_opt(o.0, 0));
             relook(true);
         }
         style_menu();

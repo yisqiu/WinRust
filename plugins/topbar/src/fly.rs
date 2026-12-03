@@ -55,7 +55,7 @@ unsafe fn open_store() -> bool {
 }
 
 /// The touch keyboard (TabTip), else the classic on-screen keyboard. Windows opens it by itself only for the Explorer shell.
-fn touch_keyboard() {
+pub fn touch_keyboard() {
     let tip = std::env::var_os("CommonProgramFiles").map(|p| std::path::PathBuf::from(p).join(r"microsoft shared\ink\TabTip.exe"));
     let exe = tip.filter(|p| p.is_file()).unwrap_or_else(|| "osk.exe".into());
     let _ = std::process::Command::new(exe).spawn();
@@ -206,6 +206,17 @@ pub fn load_apps() {
         if ok && !have.contains(&name.to_lowercase()) && !name.to_lowercase().contains("uninstall") {
             v.push((name, wide(&format!(r"shell:AppsFolder\{id}"))));
         }
+    }
+    // the classic panels Windows' own search finds and neither list above has (#307)
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    for (name, file) in [
+        (t!("Программы и компоненты", "Programs and Features", ja: "プログラムと機能", pt: "Programas e Recursos", zh: "程序和功能"), "appwiz.cpl"),
+        (t!("Диспетчер устройств", "Device Manager", ja: "デバイス マネージャー", pt: "Gerenciador de Dispositivos", zh: "设备管理器"), "devmgmt.msc"),
+        (t!("Управление дисками", "Disk Management", ja: "ディスクの管理", pt: "Gerenciamento de Disco", zh: "磁盘管理"), "diskmgmt.msc"),
+        (t!("Сетевые подключения", "Network Connections", ja: "ネットワーク接続", pt: "Conexões de Rede", zh: "网络连接"), "ncpa.cpl"),
+        (t!("Свойства системы", "System Properties", ja: "システムのプロパティ", pt: "Propriedades do Sistema", zh: "系统属性"), "sysdm.cpl"),
+    ] {
+        v.push((name.to_string(), wide(&format!(r"{sys}\System32\{file}"))));
     }
     v.sort_by_key(|a| a.0.to_lowercase());
     v.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
@@ -398,8 +409,9 @@ fn filtered() -> Vec<usize> {
         if pinned.is_empty() {
             return (0..apps.len()).collect();
         }
-        // nothing typed: only what the user pinned (an app that is not a Start menu shortcut joins the list on demand)
-        return pinned
+        // nothing typed: what the user pinned (an app that is not a Start menu shortcut joins the list on demand), then the
+        // rest, so one pinned app does not hide all the others (#273)
+        let mut v: Vec<usize> = pinned
             .iter()
             .map(|p| {
                 let w = wide(p);
@@ -411,6 +423,8 @@ fn filtered() -> Vec<usize> {
                 })
             })
             .collect();
+        v.extend((0..apps.len()).filter(|i| !v.contains(i)).collect::<Vec<_>>());
+        return v;
     }
     // typed in the wrong layout: those matches come after the direct ones
     let fq = flip_layout(&q);
@@ -502,11 +516,16 @@ unsafe fn with_iface<T>(g: &windows_sys::core::GUID, f: impl FnOnce(HANDLE, &win
 }
 
 /// The visible networks and the current connection of one adapter.
+/// Windows 11 24H2 hides the networks around while location access is off for desktop apps (#279).
+static NO_ACCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<Conn>) {
     {
         let mut out: Vec<Net> = Vec::new();
         let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = null_mut();
-        if WlanGetAvailableNetworkList(h, g, 0, null(), &mut list) == 0 {
+        let err = WlanGetAvailableNetworkList(h, g, 0, null(), &mut list);
+        NO_ACCESS.store(err == ERROR_ACCESS_DENIED, Relaxed);
+        if err == 0 {
             let l = &*list;
             for i in 0..l.dwNumberOfItems as usize {
                 let n = &*l.Network.as_ptr().add(i);
@@ -620,7 +639,7 @@ unsafe fn wifi_join(n: &Net, pass: &str) {
     let sec = if auth == "open" {
         "<authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption>".to_string()
     } else {
-        format!("<authEncryption><authentication>{auth}</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption><sharedKey><keyType>passphrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>", esc(&key))
+        format!("<authEncryption><authentication>{auth}</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption><sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>", esc(&key))
     };
     let name = esc(&n.ssid);
     let xml = format!("<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{name}</name><SSIDConfig><SSID><name>{name}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security>{sec}</security></MSM></WLANProfile>");
@@ -976,6 +995,7 @@ thread_local! {
     static MITEMS: RefCell<Vec<MItem>> = const { RefCell::new(Vec::new()) };
     static MHEAD: RefCell<Option<(HICON, &'static str, String, String)>> = const { RefCell::new(None) }; // icon (or a glyph when null), title, subtitle
     static MPICK: RefCell<Option<Pick>> = const { RefCell::new(None) };
+    static MKEYS: RefCell<(String, &'static [&'static str])> = const { RefCell::new((String::new(), &[])) };
 }
 const MW: i32 = 272; // menu width
 const MROW: i32 = 38;
@@ -990,20 +1010,32 @@ pub fn menu(cx: i32, head: Option<(HICON, &'static str, String, String)>, items:
     MITEMS.set(items);
     MHEAD.set(head);
     MPICK.set(Some(Box::new(pick)));
+    MKEYS.set((String::new(), &[]));
     MENU_X.set(if vert() { cx } else { cx - sc(MW) / 2 }); // along a side bar it holds the anchor y
     toggle(Kind::Menu);
+}
+
+/// Letters that pick an item of the menu just opened, by its index ("" = none, two letters = typed one after the other).
+pub fn menu_keys(keys: &'static [&'static str]) {
+    MKEYS.set((String::new(), keys));
 }
 
 /// (top, bottom) of each menu item in logical px, and the panel height.
 fn menu_rows() -> (Vec<(i32, i32)>, i32) {
     let mut y = if MHEAD.with_borrow(|h| h.is_some()) { MHEAD_H + 9 } else { 6 };
+    // a long menu on a small or scaled screen gets lower rows instead of running off it
+    let row = MITEMS.with_borrow(|m| {
+        let (heads, seps) = (m.iter().filter(|i| i.head).count() as i32, m.iter().filter(|i| i.sep).count() as i32);
+        let room = (unsafe { GetSystemMetrics(SM_CYSCREEN) } - bar_h() - sc(24)) * 100 / sc(100).max(1);
+        ((room - y - 6 - 28 * heads - 9 * seps) / (m.len() as i32 - heads).max(1)).clamp(22, MROW)
+    });
     let rows = MITEMS.with_borrow(|m| {
         m.iter()
             .map(|it| {
                 if it.sep {
                     y += 9;
                 }
-                let h = if it.head { 28 } else { MROW };
+                let h = if it.head { 28 } else { row };
                 y += h;
                 (y - h, y)
             })
@@ -1020,13 +1052,15 @@ pub fn context_menu(x: i32) {
         MItem::new(t!("Персонализация", "Personalization", ja: "個人用設定", pt: "Personalização", zh: "个性化")),
         MItem::new(t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器")).hint("Ctrl+Shift+Esc").sep(),
         MItem::new(t!("Чистильщик диска", "Disk Cleaner", ja: "ディスク クリーナー", pt: "Limpador de Disco", zh: "磁盘清理")),
+        MItem::new(t!("Безопасное извлечение устройств", "Safely remove hardware", ja: "ハードウェアの安全な取り外し", pt: "Remover hardware com segurança", zh: "安全删除硬件")),
+        MItem::new(t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置")),
         MItem::new(t!("Закрыть панель", "Close the bar", ja: "バーを閉じる", pt: "Fechar a barra", zh: "关闭任务栏")).danger().sep(),
     ];
     if pu {
-        items.insert(4, MItem::new(t!("Удалить мусор Windows (необратимо)", "Remove Windows junk (irreversible)", ja: "Windows の不要なものを削除 (元に戻せません)", pt: "Remover lixo do Windows (irreversível)", zh: "删除 Windows 垃圾文件（不可恢复）")).danger());
+        items.insert(6, MItem::new(t!("Удалить мусор Windows (необратимо)", "Remove Windows junk (irreversible)", ja: "Windows の不要なものを削除 (元に戻せません)", pt: "Remover lixo do Windows (irreversível)", zh: "删除 Windows 垃圾文件（不可恢复）")).danger());
     }
     menu(x, None, items, move |i| unsafe {
-        let i = if pu && i == 4 { 99 } else { i };
+        let i = if pu && i == 6 { 99 } else { i };
         match i {
             0 => open(&wide("ms-settings:")),
             1 => open(&wide("ms-settings:personalization")),
@@ -1034,7 +1068,10 @@ pub fn context_menu(x: i32) {
             2 => open(&wide(&format!(r"{}\System32\taskmgr.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())))),
             3 => open_cleaner(),
             99 => crate::open_purge(),
-            _ => _ = PostMessageW(FindWindowW(wide("topbar").as_ptr(), null()), WM_CLOSE, 0, 0), // quits the bar, brings the Windows taskbar back
+            // Explorer's tray icon is gone with its taskbar; this is the dialog behind it (#303)
+            4 => _ = Command::new("rundll32.exe").args(["shell32.dll,Control_RunDLL", "hotplug.dll"]).spawn(),
+            5 => crate::style_menu(),
+            _ => crate::close_bar(), // quits the bar, brings the Windows taskbar back
         }
     });
 }
@@ -1681,6 +1718,8 @@ unsafe fn paint(hw: HWND, k: Kind) {
             let note = NOTE.with_borrow(|n| n.clone());
             let sub = if !note.is_empty() {
                 Some((note, pal().dim))
+            } else if NO_ACCESS.load(Relaxed) {
+                Some((t!("Список сетей: включите геолокацию в Windows", "Turn on Windows location to see networks", ja: "一覧には Windows の位置情報が必要です", pt: "Ative a localização para ver as redes", zh: "请开启 Windows 定位以查看网络").into(), pal().dim))
             } else {
                 match state {
                     Link::Wifi(_) => None,
@@ -1939,6 +1978,13 @@ unsafe fn paint(hw: HWND, k: Kind) {
             } else {
                 text(dc, &q, r(64, 20, w - 64, 56), if SELALL.get() { pal().accent } else { pal().text }, DT_LEFT);
             }
+            // a still caret: shows where the typing goes (#235)
+            let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if !q.is_empty() {
+                DrawTextW(dc, wide(&q).as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+            }
+            let cx = (sc(64) + tr.right).min(sc(w - 64)) + sc(1);
+            fill(dc, RECT { left: cx, top: sc(28), right: cx + sc(1).max(1), bottom: sc(48) }, pal().accent, 0);
             if let Some((kr, ka)) = rects(k).into_iter().find(|(_, a)| *a == Act::Keyboard) {
                 g(ka, kr, card, mix(card, pal().text, 0.1), sc(14));
                 SelectObject(dc, f_glyph);
@@ -2131,6 +2177,12 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_RBUTTONUP => {
             match (k, act_at(k, x, y)) {
                 (Kind::Start, Some((_, Act::App(i)))) => app_menu(hw, i, x, y),
+                (Kind::Start, Some((_, Act::Power(2)))) => {
+                    let mut at = POINT { x, y };
+                    ClientToScreen(hw, &mut at);
+                    crate::restart_menu(if vert() { at.y } else { at.x });
+                    return 0;
+                }
                 (Kind::Wifi, Some((_, Act::Net(_) | Act::NetOff))) if PASS.with_borrow(|p| p.is_none()) => {
                     let i = if let Some((_, Act::Net(i))) = act_at(k, x, y) { i } else { NETS.with_borrow(|n| n.iter().position(|n| n.connected)).unwrap_or(0) };
                     if let Some(ssid) = NETS.with_borrow(|n| n.get(i).map(|n| n.ssid.clone())) {
@@ -2214,6 +2266,23 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     } else if let Some(ch) = char::from_u32(c).filter(|_| c >= 32) {
                         p.push(ch);
                     }
+                }
+            } else if k == Kind::Menu {
+                let ch: String = char::from_u32(c).into_iter().flat_map(char::to_lowercase).collect();
+                let hit = MKEYS.with_borrow_mut(|(typed, keys)| {
+                    typed.push_str(&if ch.is_ascii() { ch } else { flip_layout(&ch) });
+                    let hit = keys.iter().position(|k| *k == typed.as_str());
+                    if !keys.iter().any(|k| k.starts_with(typed.as_str())) {
+                        typed.clear();
+                    }
+                    hit
+                });
+                if let Some(i) = hit {
+                    close();
+                    if let Some(pick) = MPICK.take() {
+                        pick(i);
+                    }
+                    return 0;
                 }
             } else if k == Kind::Start {
                 if c == 13 {

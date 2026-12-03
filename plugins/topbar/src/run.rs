@@ -2,6 +2,12 @@
 use super::*;
 
 static TILE_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+static WIN_DOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // LWin 1, RWin 2, from every event the hook sees
+
+/// The Win keys Windows still holds down although their release already went by.
+fn stuck_win(seen: u8, system: u8) -> u8 {
+    system & !seen
+}
 
 /// The Windows "Run" box. `rundll32 shell32.dll,#61` cannot do it: ordinal 61 is RunFileDlg(hwnd, icon, dir, title,
 /// prompt, flags) and rundll32 passes other arguments. Its own thread: the box runs a modal loop until closed.
@@ -49,6 +55,19 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     PostMessageW(BAR.load(Relaxed) as HWND, SNIP, 1, 0);
                 }
                 return 1;
+            }
+        }
+        let win_bit = match k.vkCode as u16 { VK_LWIN => 1, VK_RWIN => 2, _ => 0 };
+        if win_bit != 0 {
+            if down0 { WIN_DOWN.fetch_or(win_bit, Relaxed) } else { WIN_DOWN.fetch_and(!win_bit, Relaxed) };
+        } else if down0 && k.flags & LLKHF_INJECTED == 0 {
+            // a lost release leaves Win held: typing G then opened the Game Bar (#308)
+            let sys = (GetAsyncKeyState(VK_LWIN as i32) < 0) as u8 | ((GetAsyncKeyState(VK_RWIN as i32) < 0) as u8) << 1;
+            let stuck = stuck_win(WIN_DOWN.load(Relaxed), sys);
+            for (bit, vk) in [(1, VK_LWIN), (2, VK_RWIN)] {
+                if stuck & bit != 0 {
+                    win_release(vk);
+                }
             }
         }
         if k.flags & LLKHF_INJECTED == 0 {
@@ -198,10 +217,11 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     // it sees a key between down and up (so no Start), and the synthetic up still clears the Win key for
                     // everything else (our own hook skips it: injected). A Win+key chord never reaches here: the key down
                     // clears WIN_ALONE before the release.
-                    keys(&[0xE8]);
-                    key_up(k.vkCode as u16);
+                    let sent = win_release(k.vkCode as u16);
                     PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
-                    return 1;
+                    if sent {
+                        return 1; // not sent (UIPI, secure desktop): the real release must get through
+                    }
                 }
             } else if down {
                 WIN_ALONE.store(false, Relaxed); // Win+something else: a shortcut, not a Start press
@@ -209,6 +229,19 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
         }
     }
     CallNextHookEx(null_mut(), n, w, l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stuck_win;
+
+    #[test]
+    fn only_a_released_win_key_is_stuck() {
+        assert_eq!(stuck_win(0, 1), 1);
+        assert_eq!(stuck_win(1, 1), 0); // really held
+        assert_eq!(stuck_win(2, 3), 1);
+        assert_eq!(stuck_win(1, 0), 0); // Windows cannot say (an elevated app in front)
+    }
 }
 
 // ---------- drawing ----------

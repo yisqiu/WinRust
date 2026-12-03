@@ -147,7 +147,7 @@ fn wait(n: u32, mut done: impl FnMut() -> bool) {
 /// Marks this session's autostart as done, the way Explorer did itself on older builds: an Explorer started as the shell
 /// runs the Run keys and the Startup folder again otherwise (a second Chrome window each time Settings opened). The keys
 /// are volatile: they go with the session.
-fn mark_autostart_done() {
+pub fn mark_autostart_done() {
     use windows_sys::Win32::System::{Registry::*, RemoteDesktop::ProcessIdToSessionId};
     let mut sid = 0u32;
     unsafe { ProcessIdToSessionId(std::process::id(), &mut sid) };
@@ -199,7 +199,8 @@ fn run(uri: &str) {
         started = true;
     }
     // through explorer.exe: the page opens with the user's normal token even when this process is elevated
-    for _ in 0..2 {
+    // Explorer that never became the shell would take the address for a folder and show a file window (#328)
+    for _ in 0..if explorer_shell() { 2 } else { 0 } {
         let _ = Command::new(r"C:\Windows\explorer.exe").arg(uri).status();
         wait(80, || !proc::pids(SETTINGS).is_empty());
         sleep(Duration::from_secs(1));

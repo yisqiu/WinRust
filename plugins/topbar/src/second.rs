@@ -36,7 +36,7 @@ fn rect([left, top, right, bottom]: [i32; 4]) -> RECT {
 }
 
 /// Every monitor but the primary one.
-unsafe fn others() -> Vec<[i32; 4]> {
+pub unsafe fn others() -> Vec<[i32; 4]> {
     unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> i32 {
         let mut mi: MONITORINFO = zeroed();
         mi.cbSize = size_of::<MONITORINFO>() as u32;

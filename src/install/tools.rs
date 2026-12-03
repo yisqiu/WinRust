@@ -123,7 +123,9 @@ pub(crate) fn db_uninstall() -> Result<(), String> {
 /// purge.exe itself; there is nothing to put back. OneDrive and Edge are not part of it (`purge.exe --apply --onedrive --edge`).
 pub(crate) fn pu_install() -> Result<(), String> {
     tool_install("purge.exe", &pu_dir(), None)?;
-    out(&pu_dir().join("purge.exe").display().to_string(), &["--apply"]).map(|_| ())
+    // Windows refuses some apps on some builds (#296). What is gone is gone: a rollback would only take purge.exe away
+    soft("purge", out(&pu_dir().join("purge.exe").display().to_string(), &["--apply"]).map(|_| ()));
+    Ok(())
 }
 
 pub(crate) fn pu_uninstall() -> Result<(), String> {

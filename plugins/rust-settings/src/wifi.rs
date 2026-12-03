@@ -162,13 +162,18 @@ pub fn scan() {
     }
 }
 
+/// Windows 11 24H2 hides the networks while location access is off for desktop apps (#279).
+pub static DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Visible networks from the last scan. Empty without a Wi-Fi adapter or with the radio off.
 pub fn list() -> Vec<Net> {
     let Some((c, guids)) = open_all() else { return vec![] };
     let mut out = vec![];
     for guid in guids {
         let mut nl: *mut WLAN_AVAILABLE_NETWORK_LIST = null_mut();
-        if unsafe { WlanGetAvailableNetworkList(c.0, &guid, 0, null(), &mut nl) } != 0 || nl.is_null() {
+        let err = unsafe { WlanGetAvailableNetworkList(c.0, &guid, 0, null(), &mut nl) };
+        DENIED.store(err == 5, std::sync::atomic::Ordering::Relaxed); // ERROR_ACCESS_DENIED
+        if err != 0 || nl.is_null() {
             continue;
         }
         let items = unsafe { std::slice::from_raw_parts((*nl).Network.as_ptr(), (*nl).dwNumberOfItems as usize) };

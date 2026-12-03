@@ -352,6 +352,7 @@ unsafe fn open(h: HWND, reveal: bool) {
         return run_selected(h, reveal && GetKeyState(VK_SHIFT as i32) < 0); // Ctrl+Shift+Enter: as administrator
     }
     let Some(p) = st(|s| if s.rename.is_some() { None } else { s.results.get(s.sel).cloned() }) else { return };
+    AllowSetForegroundWindow(u32::MAX); // while we are still in front: what opens may come to the front (#272)
     hide(h);
     if let Some((.., act)) = quick::split(&p) {
         return quick_act(h, act);
@@ -359,14 +360,36 @@ unsafe fn open(h: HWND, reveal: bool) {
     if reveal {
         winrust_common::reveal(&p);
     } else {
-        ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&p).as_ptr(), null(), null(), SW_SHOWNORMAL);
+        open_path(p);
     }
+}
+
+/// Opens a search result. Without Explorer as the shell its folder verb hung for 30 s and ended in "class not registered"
+/// (#255): folders go to rust-explorer, the rest off the UI thread.
+fn open_path(p: String) {
+    use windows_sys::Win32::{System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx}, UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW}};
+    std::thread::spawn(move || unsafe {
+        if let Some(rx) = winrust_common::file_manager().filter(|_| std::path::Path::new(&p).is_dir())
+            && std::process::Command::new(rx).arg(&p).spawn().is_ok()
+        {
+            return;
+        }
+        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let file = wide(&p);
+        let mut ei: SHELLEXECUTEINFOW = zeroed();
+        ei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        ei.fMask = SEE_MASK_NOASYNC; // this thread ends right after
+        ei.lpFile = file.as_ptr();
+        ei.nShow = SW_SHOWNORMAL;
+        ShellExecuteExW(&mut ei);
+    });
 }
 
 /// Run mode: starts the selected row (the typed text unless another row was picked), from the user's folder
 /// like the Windows Run box. Only what started goes into the history.
 unsafe fn run_selected(h: HWND, admin: bool) {
     let Some(line) = st(|s| s.results.get(s.sel).cloned()) else { return };
+    AllowSetForegroundWindow(u32::MAX);
     hide(h);
     if start_cmd(&line, admin) {
         run::remember(&line);
@@ -538,7 +561,7 @@ unsafe fn quick_act(h: HWND, act: &str) {
     } else if act == "mods" {
         if let Some(d) = winrust_common::mods::dir() {
             let _ = fs::create_dir_all(&d);
-            ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&d.to_string_lossy()).as_ptr(), null(), null(), SW_SHOWNORMAL);
+            open_path(d.to_string_lossy().into_owned());
         }
     }
 }
