@@ -30,6 +30,7 @@ mod run;
 mod shot;
 mod lang;
 mod settings;
+mod arke_click;
 mod second; // a bar on every other monitor
 mod notif; // notifications under the calendar
 mod thumbs;
@@ -3710,6 +3711,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let x = (lp & 0xffff) as i16 as i32;
             let y = (lp >> 16) as i16 as i32;
             let h = hit(hwnd, x, y);
+            arke_click::press(hwnd, msg == WM_LBUTTONDOWN && h == NONE, x, y);
             if msg == WM_LBUTTONDOWN {
                 if let Some(button) = button_key(h) {
                     BUTTON_DRAG.set(Some(ButtonDrag { button, start_x: x, start_y: y, moved: false }));

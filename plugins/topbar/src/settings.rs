@@ -18,6 +18,7 @@ pub(crate) unsafe fn style_menu() {
         fly::MItem::new(t!("Прятать панель, пока она не нужна", "Hide the bar until needed", ja: "必要なときだけバーを表示", pt: "Esconder a barra até ser necessária", zh: "不用时隐藏任务栏")).on(st::autohide()),
         fly::MItem::new(t!("Окна и мониторы", "Windows and monitors", ja: "ウィンドウとモニター", pt: "Janelas e monitores", zh: "窗口与显示器")).hint("›"),
         fly::MItem::new(t!("Сбросить всё по умолчанию…", "Reset everything to defaults…", ja: "すべて初期設定に戻す…", pt: "Restaurar tudo ao padrão…", zh: "将所有设置恢复默认…")).danger().sep(),
+        fly::MItem::new(t!("Дополнительные настройки", "Custom features", ja: "追加機能", pt: "Recursos personalizados", zh: "二开选项")).hint("›"),
     ];
     gear_page("\u{E713}", t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置"), t!("Вид панели и программ WinRust", "Look of the bar and the WinRust programs", ja: "バーと WinRust プログラムの外観", pt: "Aparência da barra e dos programas da WinRust", zh: "任务栏与 WinRust 程序的外观"), items, |i| match i {
         1 => theme_page(),
@@ -34,6 +35,20 @@ pub(crate) unsafe fn style_menu() {
         }
         10 => windows_page(),
         11 => reset_page(),
+        12 => custom_page(),
+        _ => {}
+    });
+}
+
+unsafe fn custom_page() {
+    let title = t!("Дополнительные настройки", "Custom features", ja: "追加機能", pt: "Recursos personalizados", zh: "二开选项");
+    let toggle = t!("Двойной щелчок по панели активирует Arke", "Activate Arke by double-clicking the blank taskbar", ja: "タスクバーの空白のダブルクリックで Arke を表示", pt: "Ativar Arke com duplo clique na área vazia da barra", zh: "双击任务栏空白处激活 Arke");
+    gear_page("\u{E713}", title, "", vec![back(), fly::MItem::new(toggle).on(arke_click::enabled())], |i| match i {
+        0 => style_menu(),
+        1 => {
+            arke_click::toggle();
+            custom_page();
+        }
         _ => {}
     });
 }

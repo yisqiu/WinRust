@@ -299,8 +299,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             HOT.set((null_mut(), NONE));
             InvalidateRect(hwnd, null(), 0);
         }
-        WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
-            press_button(hwnd, hit(hwnd, x), msg);
+        WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN => {
+            let button = hit(hwnd, x);
+            let y = (lp >> 16) as i16 as i32;
+            super::arke_click::press(hwnd, msg == WM_LBUTTONDOWN && button == NONE, x, y);
+            if msg == WM_RBUTTONDOWN {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            press_button(hwnd, button, msg);
             InvalidateRect(hwnd, null(), 0);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
