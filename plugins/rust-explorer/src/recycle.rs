@@ -2,8 +2,8 @@
 //! and restores / deletes by moving or removing the $R files, so it works without Explorer. It looks like the file
 //! manager: a painted header (bin icon, title, summary, search box, pill buttons) over a list whose rows are drawn by hand.
 #![allow(unsafe_op_in_unsafe_fn)] // Win32 calls throughout, as in main.rs
-use super::{icon_of, menu, put, size_text, ui, w, warn, SORT_ASC, SORT_COL};
-use std::{cell::{Cell, RefCell}, fs, io, path::{Path, PathBuf}, ptr, sync::atomic::Ordering::Relaxed};
+use super::{icon_of, menu, put, size_text, ui, w, warn, sort_order, set_sort};
+use std::{cell::{Cell, RefCell}, fs, io, path::{Path, PathBuf}, ptr};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL}, Shell::*, WindowsAndMessaging::*}};
 use winrust_common::{style::mix, t, tf};
 
@@ -374,8 +374,7 @@ unsafe fn draw(lp: LPARAM) -> LRESULT {
 
 pub fn run() {
     unsafe {
-        SORT_COL.store(2, Relaxed); // the header's arrow: newest deletion first
-        SORT_ASC.store(false, Relaxed);
+        set_sort(2, false); // the header's arrow: newest deletion first
         let inst = GetModuleHandleW(ptr::null());
         let cls = w("RxBin");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: cls.as_ptr(), hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW), hIcon: LoadIconW(inst, 1 as _), hbrBackground: CreateSolidBrush(ui::pal().bg), ..std::mem::zeroed() });
@@ -425,7 +424,7 @@ unsafe fn create(h: HWND) {
 /// Reads the bin again and shows it in the current order.
 unsafe fn reload(h: HWND) {
     let mut all = list();
-    sort(&mut all, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
+    sort(&mut all, sort_order().0, sort_order().1);
     ALL.set(all);
     let old = BIG_ICON.replace(0); // full / empty may have changed
     if old != 0 { DestroyIcon(old as HICON); }
@@ -608,9 +607,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 LVN_ITEMCHANGED => { InvalidateRect(h, ptr::null(), 0); } // the buttons follow the selection
                 LVN_COLUMNCLICK => {
                     let c = (*(lp as *const NMLISTVIEW)).iSubItem as usize;
-                    let asc = if SORT_COL.load(Relaxed) == c { !SORT_ASC.load(Relaxed) } else { c != 2 && c != 3 }; // dates and sizes start big
-                    SORT_COL.store(c, Relaxed);
-                    SORT_ASC.store(asc, Relaxed);
+                    let (column, order) = sort_order();
+                    let asc = if column == c { !order } else { c != 2 && c != 3 }; // dates and sizes start big
+                    set_sort(c, asc);
                     ALL.with_borrow_mut(|v| sort(v, c, asc));
                     apply(h);
                     InvalidateRect(put(list, LVM_GETHEADER, 0, 0) as HWND, ptr::null(), 0);

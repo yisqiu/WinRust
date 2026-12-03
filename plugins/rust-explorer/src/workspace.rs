@@ -1,7 +1,6 @@
 //! Extra file pane and two independent shortcut collections.
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
-use std::os::windows::ffi::OsStringExt;
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, GetDC, HDC, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT};
 use winrust_common::style::mix;
 
@@ -37,22 +36,12 @@ struct Workspace {
     right: HWND,
     address: HWND,
     chrome: HWND,
-    tabs: Vec<Hist>,
-    active: usize,
-    filter: Option<String>,
-    type_edits: [HWND; 2],
-    type_open: [bool; 2],
-    type_base: [Option<Vec<Row>>; 2],
     bars: [HWND; 2],
     favorites: Vec<RECT>,
     favorite_scroll: i32,
     favorite_max_scroll: i32,
     favorite_press: Option<(usize, POINT)>,
     favorite_edit: Option<(HWND, u64)>,
-    dir: PathBuf,
-    files: Vec<(PathBuf, bool)>,
-    file_rows: Vec<Row>,
-    sort: (usize, bool),
     shortcuts: Vec<Shortcut>,
     group: [u64; 2],
     visible: [Vec<u64>; 2],
@@ -272,7 +261,7 @@ unsafe fn child(parent: HWND, class: &str, label: &str, style: u32, id: usize) -
 }
 
 pub unsafe fn init(h: HWND, dir: PathBuf) {
-    let right = child(h, "SysListView32", "", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHAREIMAGELISTS | LVS_EDITLABELS, 0);
+    let right = child(h, "SysListView32", "", WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHAREIMAGELISTS | LVS_EDITLABELS, 0);
     put(right, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
     col(right, 0, "名称", ui::sc(270), false);
     col(right, 1, "修改日期", ui::sc(100), false);
@@ -317,10 +306,20 @@ pub unsafe fn init(h: HWND, dir: PathBuf) {
         input
     });
     WORK.set(Some(Workspace {
-        right, address, chrome, tabs: vec![Hist::default()], active: 0, filter: None, type_edits, type_open: [false; 2], type_base: Default::default(), bars: [middle, bottom],
-        favorites: Vec::new(), favorite_scroll: 0, favorite_max_scroll: 0, favorite_press: None, favorite_edit: None, dir: PathBuf::new(),
-        files: Vec::new(), file_rows: Vec::new(), sort: default_sort(), shortcuts: read(), group: [0; 2], visible: Default::default(), drag: None, active_right: false, frames: Default::default(), splitters, hover_splitter: ptr::null_mut(), width_dip, rail_text, rail_icon, rail_rows: Vec::new(), rail_hot: None, rail_colors, drives: drive_paths(), visits, resizing: None,
+        right, address, chrome, bars: [middle, bottom],
+        favorites: Vec::new(), favorite_scroll: 0, favorite_max_scroll: 0, favorite_press: None, favorite_edit: None,
+        shortcuts: read(), group: [0; 2], visible: Default::default(), drag: None, active_right: false, frames: Default::default(), splitters, hover_splitter: ptr::null_mut(), width_dip, rail_text, rail_icon, rail_rows: Vec::new(), rail_hot: None, rail_colors, drives: drive_paths(), visits, resizing: None,
     }));
+    in_pane(1, || {
+        let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 64, 64);
+        put(right, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
+        put(right, LVM_SETICONSPACING, 0, ((THUMB as isize + 34) << 16) | (THUMB as isize + 24));
+        if single_click() { put(right, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_ONECLICKACTIVATE as usize, LVS_EX_ONECLICKACTIVATE as isize); }
+        ST.with_borrow_mut(|p| { p.list = right; p.tab = chrome; p.edit = address; p.himl = himl as isize; p.tabs.push(PathBuf::new()); });
+        let (col, asc) = default_sort();
+        set_sort(col, asc);
+    });
+    for (pane, edit) in type_edits.into_iter().enumerate() { in_pane(pane, || ST.with_borrow_mut(|p| p.filter_edit = edit)); }
     ui::style_list(right);
     for target in [right, middle, bottom] { let _ = sh::register_drop(target, h as isize); }
     style_rail();
@@ -681,7 +680,7 @@ unsafe fn end_favorite_rename(owner: HWND, commit: bool) {
     refresh_bars();
 }
 
-pub fn right_dir() -> Option<PathBuf> { with(|w| w.dir.clone()) }
+pub fn right_dir() -> Option<PathBuf> { with(|_| in_pane(1, cur_dir)) }
 
 unsafe fn item(list: HWND, row: usize, name: &str, image: Option<i32>) {
     let mut name = w(name);
@@ -695,14 +694,11 @@ unsafe fn item(list: HWND, row: usize, name: &str, image: Option<i32>) {
 
 pub fn type_edit(chrome: HWND) -> Option<HWND> {
     let pane = usize::from(is_chrome(chrome));
-    with(|w| w.type_open[pane].then_some(w.type_edits[pane])).flatten()
+    in_pane(pane, || ST.with(|p| p.try_borrow().ok().and_then(|p| p.filter_rows.as_ref().map(|_| p.filter_edit))))
 }
 
 pub fn discard_type_filter(pane: usize) {
-    let Some(Some(edit)) = update(|w| {
-        w.type_base[pane] = None;
-        std::mem::replace(&mut w.type_open[pane], false).then_some(w.type_edits[pane])
-    }) else { return };
+    let Some(edit) = in_pane(pane, || ST.with_borrow_mut(|p| p.filter_rows.take().map(|_| p.filter_edit))) else { return };
     unsafe {
         ShowWindow(edit, SW_HIDE);
         let chrome = GetParent(edit);
@@ -712,14 +708,14 @@ pub fn discard_type_filter(pane: usize) {
 }
 
 pub unsafe fn start_type(h: HWND, pane: usize, c: WPARAM) -> bool {
-    let dir = if pane == 0 { cur_dir() } else { right_dir().unwrap_or_default() };
+    let dir = in_pane(pane, cur_dir);
     if is_pc(&dir) || dir.as_os_str().is_empty() { return false; }
-    let Some(edit) = with(|w| w.type_edits[pane]) else { return false };
-    if !with(|w| w.type_open[pane]).unwrap_or(false) {
-        let base = if pane == 0 { ST.with_borrow(|st| st.rows.clone()) }
-            else { with(|w| w.file_rows.clone()).unwrap_or_default() };
+    let (edit, open) = in_pane(pane, || ST.with_borrow(|p| (p.filter_edit, p.filter_rows.is_some())));
+    if edit.is_null() { return false; }
+    if !open {
+        let base = in_pane(pane, || ST.with_borrow(|st| st.rows.clone()));
         SetWindowTextW(edit, w("").as_ptr());
-        update(|w| { w.type_open[pane] = true; w.type_base[pane] = Some(base); });
+        in_pane(pane, || ST.with_borrow_mut(|p| p.filter_rows = Some(base)));
     }
     let chrome = GetParent(edit);
     ui::place_edit(chrome);
@@ -738,28 +734,28 @@ fn matches_terms(name: &str, query: &str) -> bool {
 }
 
 unsafe fn apply_typed_filter(pane: usize, query: &str) {
-    let Some(mut rows) = with(|w| w.type_base[pane].clone()).flatten() else { return };
+    let Some(mut rows) = in_pane(pane, || ST.with_borrow(|p| p.filter_rows.clone())) else { return };
     let query = query.to_lowercase();
     if !query.trim().is_empty() { rows.retain(|r| !r.hdr && matches_terms(&r.name, &query)); }
-    if pane == 0 {
-        let dir = cur_dir();
-        folder_sizes::populate(&dir, &mut rows);
-        let list = ST.with_borrow_mut(|st| { st.rows = rows; st.list });
-        let n = ST.with_borrow(|st| st.rows.len());
+    in_pane(pane, || {
+        folder_sizes::populate(&cur_dir(), &mut rows);
+        let n = rows.len();
+        let list = ST.with_borrow_mut(|p| { p.rows = rows; p.list });
         let clear = LVITEMW { stateMask: LVIS_SELECTED | LVIS_FOCUSED, ..std::mem::zeroed() };
         put(list, LVM_SETITEMSTATE, usize::MAX, &clear as *const _ as isize);
         put(list, LVM_SETITEMCOUNT, n, 0);
         InvalidateRect(list, ptr::null(), 1);
-    } else {
-        let Some((list, dir)) = with(|w| (w.right, w.dir.clone())) else { return };
-        folder_sizes::populate(&dir, &mut rows);
-        replace_right_rows(list, &dir, rows);
-    }
+    });
+}
+
+fn filter_pane(edit: HWND) -> Option<usize> {
+    if edit.is_null() { return None; }
+    PANES.with(|panes| panes.iter().position(|p| p.try_borrow().is_ok_and(|p| p.filter_edit == edit)))
 }
 
 pub unsafe fn filter_command(input: HWND, code: u16) -> bool {
-    let Some(pane) = with(|w| w.type_edits.iter().position(|&x| x == input)).flatten() else { return false };
-    if code == EN_CHANGE as u16 && with(|w| w.type_open[pane]).unwrap_or(false) {
+    let Some(pane) = filter_pane(input) else { return false };
+    if code == EN_CHANGE as u16 && in_pane(pane, || ST.with_borrow(|p| p.filter_rows.is_some())) {
         let mut text = vec![0; GetWindowTextLengthW(input) as usize + 1];
         let n = GetWindowTextW(input, text.as_mut_ptr(), text.len() as i32);
         apply_typed_filter(pane, &String::from_utf16_lossy(&text[..n.max(0) as usize]));
@@ -768,16 +764,16 @@ pub unsafe fn filter_command(input: HWND, code: u16) -> bool {
 }
 
 pub unsafe fn close_type_filter(pane: usize) -> bool {
-    if !with(|w| w.type_open[pane]).unwrap_or(false) { return false; }
+    if !in_pane(pane, || ST.with_borrow(|p| p.filter_rows.is_some())) { return false; }
     apply_typed_filter(pane, "");
     discard_type_filter(pane);
-    let list = if pane == 0 { ST.with_borrow(|st| st.list) } else { with(|w| w.right).unwrap_or_default() };
+    let list = in_pane(pane, || ST.with_borrow(|p| p.list));
     SetFocus(list);
     true
 }
 
 unsafe fn select_filtered(pane: usize) {
-    let list = if pane == 0 { ST.with_borrow(|st| st.list) } else { with(|w| w.right).unwrap_or_default() };
+    let list = in_pane(pane, || ST.with_borrow(|p| p.list));
     SetFocus(list);
     if put(list, LVM_GETITEMCOUNT, 0, 0) > 0 {
         let it = LVITEMW { state: LVIS_SELECTED | LVIS_FOCUSED, stateMask: LVIS_SELECTED | LVIS_FOCUSED, ..std::mem::zeroed() };
@@ -792,43 +788,15 @@ pub fn default_sort() -> (usize, bool) {
 
 pub unsafe fn set_default_sort(h: HWND, col: usize, asc: bool) {
     if !save_pref(h, "default-sort.txt", &format!("{col} {}", u8::from(asc))) { return; }
-    SORT_COL.store(col, Relaxed);
-    SORT_ASC.store(asc, Relaxed);
-    update(|w| w.sort = (col, asc));
-    let left = ST.with_borrow(|st| st.list);
-    InvalidateRect(put(left, LVM_GETHEADER, 0, 0) as HWND, ptr::null(), 1);
-    if let Some(right) = with(|w| w.right) {
-        InvalidateRect(put(right, LVM_GETHEADER, 0, 0) as HWND, ptr::null(), 1);
-    }
-    reload(h);
-    if let Some(dir) = right_dir() { load_right(h, dir, false, filter()); }
-    InvalidateRect(h, ptr::null(), 0);
-}
-
-pub fn right_sort() -> (usize, bool) { with(|w| w.sort).unwrap_or((0, true)) }
-
-pub fn redraw_right_list() {
-    if let Some(list) = with(|w| w.right) {
-        unsafe { InvalidateRect(list, ptr::null(), 0); }
-    }
-}
-
-pub fn right_size(name: &str, bytes: Option<u64>) {
-    let Some((list, row)) = update(|w| {
-        let row = w.file_rows.iter_mut().position(|r| {
-            if r.dir && r.name == name { if let Some(n) = bytes { r.size = n; } true } else { false }
+    for pane in 0..2 {
+        in_pane(pane, || {
+            set_sort(col, asc);
+            let list = ST.with_borrow(|p| p.list);
+            InvalidateRect(put(list, LVM_GETHEADER, 0, 0) as HWND, ptr::null(), 1);
+            reload(h);
         });
-        (w.right, row)
-    }) else { return };
-    if let Some(i) = row { put(list, LVM_REDRAWITEMS, i, i as isize); }
-}
-
-pub fn right_row(i: usize) -> Option<(String, bool, u64, u64, i32, bool)> {
-    update(|w| {
-        let r = w.file_rows.get_mut(i)?;
-        if r.icon < 0 { r.icon = icon_of(&w.dir.join(&r.name), r.dir); }
-        Some((r.name.clone(), r.dir, r.time, r.size, r.icon, false))
-    }).flatten()
+    }
+    InvalidateRect(h, ptr::null(), 0);
 }
 
 pub unsafe fn redraw_chrome() {
@@ -840,134 +808,8 @@ pub unsafe fn redraw_chrome() {
 
 pub fn is_chrome(h: HWND) -> bool { with(|w| w.chrome == h).unwrap_or(false) }
 
-pub fn chrome_snapshot() -> Option<(Vec<String>, usize, bool, bool, bool, HWND, PathBuf)> {
-    with(|w| {
-        let hist = &w.tabs[w.active];
-        (w.tabs.iter().map(|t| t.v.get(t.pos).map_or_else(|| "新标签页".to_string(), label)).collect(),
-            w.active, hist.pos > 0, hist.pos + 1 < hist.v.len(), false, w.address, w.dir.clone())
-    })
-}
-
-pub fn filter() -> Option<String> { with(|w| w.filter.clone()).flatten() }
-
-pub unsafe fn focus_address(search: bool) {
-    if let Some((chrome, edit)) = with(|w| (w.chrome, w.address)) {
-        ui::place_edit(chrome);
-        ShowWindow(edit, SW_SHOW);
-        SetFocus(edit);
-        if search {
-            SetWindowTextW(edit, w("? ").as_ptr());
-            put(edit, EM_SETSEL, 2, 2);
-        } else {
-            put(edit, EM_SETSEL, 0, -1);
-        }
-    }
-}
-
-pub unsafe fn chrome_action(h: HWND, action: usize, idx: usize) {
-    match action {
-        1..=5 => {
-            let Some(dir) = update(|w| match action {
-                1 if idx < w.tabs.len() => { w.active = idx; w.tabs[idx].v.get(w.tabs[idx].pos).cloned() }
-                2 if idx < w.tabs.len() && w.tabs.len() > 1 => {
-                    w.tabs.remove(idx);
-                    if w.active > idx || w.active == w.tabs.len() { w.active -= 1; }
-                    let t = &w.tabs[w.active]; t.v.get(t.pos).cloned()
-                }
-                3 => {
-                    let mut tab = Hist::default();
-                    tab.visit(w.dir.clone());
-                    w.tabs.push(tab);
-                    w.active = w.tabs.len() - 1;
-                    Some(w.dir.clone())
-                }
-                4 => w.tabs[w.active].back(),
-                5 => w.tabs[w.active].forward(),
-                _ => None,
-            }).flatten() else { return };
-            open_right(h, dir, false);
-        }
-        6 => right_action(h, RIGHT_UP),
-        7 => right_action(h, REFRESH),
-        8 => if let Some(list) = with(|w| w.right) {
-            let mode = put(list, LVM_GETVIEW, 0, 0);
-            put(list, LVM_SETVIEW, if mode == LV_VIEW_DETAILS as isize { LV_VIEW_LIST } else { LV_VIEW_DETAILS } as usize, 0);
-        },
-        9 => { start_type(h, 1, 0); },
-        10..=14 if !right_dir().is_some_and(|p| is_pc(&p)) => {
-            let Some(list) = with(|w| w.right) else { return };
-            let row = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-            match action {
-                10 | 11 => if let Some((p, _)) = picked_right(row as usize) { let _ = sh::clip_set(h, &[p], action == 10); },
-                12 => if let Some(dir) = right_dir() { paste(h, &dir); right_action(h, REFRESH); },
-                13 => if row >= 0 { SetFocus(list); put(list, LVM_EDITLABELW, row as usize, 0); },
-                14 => if let (Some((p, _)), Some(dir)) = (picked_right(row as usize), right_dir()) {
-                    let _ = sh::fileop(h, sh::Op::Delete, &[p], &dir);
-                    right_action(h, REFRESH);
-                },
-                _ => {}
-            }
-        }
-        _ => {}
-    }
-}
-
-pub unsafe fn open_right(h: HWND, dir: PathBuf, quiet: bool) {
-    load_right(h, dir, quiet, None);
-}
-unsafe fn load_right(h: HWND, dir: PathBuf, quiet: bool, query: Option<String>) {
-    let dir = if is_pc(&dir) { PathBuf::from(THIS_PC) } else { dir };
-    let changed = right_dir().as_ref() != Some(&dir);
-    let mut rows = if is_pc(&dir) { drive_rows() } else {
-        let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(err) => {
-            if !quiet { warn(h, &format!("无法打开目录：{err}")); }
-            return;
-        }
-    };
-        let mut rows: Vec<Row> = entries.flatten().filter(|e|
-        query.as_ref().is_none_or(|q| e.file_name().to_string_lossy().to_lowercase().contains(q))
-    ).map(|entry| {
-        let meta = entry.metadata().ok();
-        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-        Row {
-            name: entry.file_name().to_string_lossy().into_owned(),
-            dir: is_dir,
-            size: meta.as_ref().map_or(0, |m| m.file_size()),
-            time: meta.as_ref().map_or(0, |m| m.last_write_time()),
-            icon: -1, thumb: -2, hdr: false,
-        }
-    }).collect();
-        let (sort, asc) = right_sort();
-        sort_rows(&mut rows, sort, asc);
-        rows
-    };
-    folder_sizes::new_listing(1);
-    folder_sizes::populate(&dir, &mut rows);
-    discard_type_filter(1);
-    let Some((list, address, chrome)) = with(|w| (w.right, w.address, w.chrome)) else { return };
-    update(|w| {
-        w.tabs[w.active].visit(dir.clone());
-        w.dir = dir.clone();
-        w.filter = query;
-    });
-    replace_right_rows(list, &dir, rows);
-    SetWindowTextW(address, w(&dir.to_string_lossy()).as_ptr());
-    InvalidateRect(chrome, ptr::null(), 0);
-    if changed { record_visit(&dir); }
-    put(list, WM_SETREDRAW, 1, 0);
-    InvalidateRect(list, ptr::null(), 1);
-}
-
-unsafe fn replace_right_rows(list: HWND, dir: &Path, rows: Vec<Row>) {
-    let files = rows.iter().map(|r| (dir.join(&r.name), r.dir)).collect();
-    put(list, WM_SETREDRAW, 0, 0);
-    put(list, LVM_DELETEALLITEMS, 0, 0);
-    for (i, row) in rows.iter().enumerate() { item(list, i, &row.name, None); }
-    update(|w| { w.files = files; w.file_rows = rows; });
-    put(list, WM_SETREDRAW, 1, 0);
-    InvalidateRect(list, ptr::null(), 1);
+pub unsafe fn open_right(h: HWND, dir: PathBuf, _quiet: bool) {
+    in_pane(1, || load(h, dir));
 }
 
 fn rail_place(path: PathBuf, name: String) -> RailRow {
@@ -1228,29 +1070,10 @@ unsafe fn remove(h: HWND, entry: Shortcut) {
 }
 
 unsafe fn right_action(h: HWND, action: usize) {
-    if action == RIGHT_GO {
-        if let Some(edit) = with(|w| w.address) {
-            let mut buf = vec![0u16; GetWindowTextLengthW(edit) as usize + 1];
-            let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
-            if n > 0 {
-                let value = std::ffi::OsString::from_wide(&buf[..n as usize]);
-                if let Some(query) = value.to_string_lossy().strip_prefix('?') {
-                    if let Some(dir) = right_dir() {
-                        let q = query.trim().to_lowercase();
-                        load_right(h, dir, false, (!q.is_empty()).then_some(q));
-                    }
-                } else {
-                    let path = PathBuf::from(value);
-                    let path = if path.is_relative() && !is_pc(&path) { right_dir().unwrap_or_default().join(path) } else { path };
-                    open_right(h, path, false);
-                }
-            }
-            if let Some(list) = with(|w| w.right) { SetFocus(list); }
-        }
-    } else if let Some(dir) = right_dir() {
-        if action == RIGHT_UP {
-            if let Some(parent) = up_from(&dir) { open_right(h, parent, false); }
-        } else { open_right(h, dir, false); }
+    match action {
+        RIGHT_GO => { SendMessageW(h, WM_GO, 13 | (1 << 16), 0); }
+        RIGHT_UP => { SendMessageW(h, ui::WM_UI, 6 | (1 << 16), 0); }
+        _ => in_pane(1, || reload(h)),
     }
 }
 
@@ -1278,29 +1101,12 @@ pub unsafe fn command(h: HWND, id: usize) -> bool {
     true
 }
 
-fn picked_right(row: usize) -> Option<(PathBuf, bool)> {
-    with(|w| w.files.get(row).cloned()).flatten()
-}
-
-unsafe fn right_open(h: HWND, row: usize) {
-    if let Some((path, dir)) = picked_right(row) {
-        if dir { open_right(h, path, false); }
-        else { ShellExecuteW(h, ptr::null(), w(&path.to_string_lossy()).as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL); }
-    }
-}
-
 pub unsafe fn notify(h: HWND, hdr: &NMHDR, lp: LPARAM) -> Option<LRESULT> {
-    let (right, bars) = with(|w| (w.right, w.bars))?;
+    let bars = with(|w| w.bars)?;
     let list = hdr.hwndFrom;
     let shelf = bars.iter().position(|&bar| bar == list);
-    if right != list && shelf.is_none() { return None; }
+    shelf?;
     match hdr.code {
-        NM_CUSTOMDRAW if right == list => return Some(ui::list_draw(lp)),
-        LVN_COLUMNCLICK if right == list => {
-            let col = (*(lp as *const NMLISTVIEW)).iSubItem as usize;
-            update(|w| w.sort = (col, w.sort.0 != col || !w.sort.1));
-            if let Some(dir) = right_dir() { load_right(h, dir, false, filter()); }
-        }
         NM_CUSTOMDRAW if shelf.is_some() => {
             let data = &*(lp as *const NMLVCUSTOMDRAW);
             return Some(match data.nmcd.dwDrawStage {
@@ -1313,29 +1119,11 @@ pub unsafe fn notify(h: HWND, hdr: &NMHDR, lp: LPARAM) -> Option<LRESULT> {
             let hit = &*(lp as *const NMITEMACTIVATE);
             if hit.iItem >= 0 && GetCapture() != h { open_shortcut(h, 0, hit.iItem as usize, false); }
         }
-        NM_DBLCLK if right == list => {
-            let hit = &*(lp as *const NMITEMACTIVATE);
-            if hit.iItem >= 0 { right_open(h, hit.iItem as usize); }
-        }
         NM_RCLICK => {
             let hit = &*(lp as *const NMITEMACTIVATE);
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
-            if let Some(s) = shelf { menu_at(h, s, usize::try_from(hit.iItem).ok(), pt); }
-            else {
-                let menu = CreatePopupMenu();
-                AppendMenuW(menu, MF_STRING, REFRESH, w("刷新").as_ptr());
-                if hit.iItem >= 0 {
-                    AppendMenuW(menu, MF_STRING, 4141, w("打开").as_ptr());
-                }
-                let action = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, ptr::null()) as usize;
-                DestroyMenu(menu);
-                match action {
-                    REFRESH => right_action(h, REFRESH),
-                    4141 => right_open(h, hit.iItem as usize),
-                    _ => {}
-                }
-            }
+            menu_at(h, shelf.unwrap(), usize::try_from(hit.iItem).ok(), pt);
         }
         LVN_GETINFOTIPW if shelf == Some(0) => {
             let tip = &*(lp as *const NMLVGETINFOTIPW);
@@ -1361,22 +1149,6 @@ pub unsafe fn notify(h: HWND, hdr: &NMHDR, lp: LPARAM) -> Option<LRESULT> {
             let edit = &*(lp as *const NMLVDISPINFOW);
             return Some(isize::from(shortcut(shelf.unwrap(), edit.item.iItem as usize).is_none()));
         }
-        LVN_BEGINLABELEDITW if right == list && right_dir().is_some_and(|p| is_pc(&p)) => return Some(1),
-        LVN_ENDLABELEDITW if right == list => {
-            let edit = &*(lp as *const NMLVDISPINFOW);
-            let Some((old, _)) = picked_right(edit.item.iItem as usize) else { return Some(0) };
-            if edit.item.pszText.is_null() { return Some(0); }
-            let p = edit.item.pszText;
-            let len = (0..).take_while(|i| *p.add(*i) != 0).count();
-            let name = PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, len)));
-            if name.file_name() != Some(name.as_os_str()) { return Some(0); }
-            let to = old.with_file_name(name);
-            if old == to { return Some(1); }
-            if to.exists() { warn(h, "目标名称已存在"); return Some(0); }
-            if let Err(e) = fs::rename(&old, &to) { warn(h, &e.to_string()); return Some(0); }
-            PostMessageW(h, WM_APP, 0, 0);
-            return Some(1);
-        }
         LVN_ENDLABELEDITW if shelf.is_some() => {
             let edit = &*(lp as *const NMLVDISPINFOW);
             if !edit.item.pszText.is_null() {
@@ -1397,8 +1169,6 @@ pub unsafe fn notify(h: HWND, hdr: &NMHDR, lp: LPARAM) -> Option<LRESULT> {
                     update(|w| w.drag = Some((s, hit.iItem as usize)));
                     SetCapture(h);
                 }
-            } else if !right_dir().is_some_and(|p| is_pc(&p)) && let Some((p, _)) = picked_right(hit.iItem as usize) {
-                let _ = sh::drag(h, &[p]);
             }
         }
         _ => {}
@@ -1501,7 +1271,7 @@ pub unsafe fn key(h: HWND, control: HWND, key: usize) -> bool {
         end_favorite_rename(h, key == 13);
         return true;
     }
-    if let Some(pane) = with(|w| w.type_edits.iter().position(|&e| e == control)).flatten() {
+    if let Some(pane) = filter_pane(control) {
         if key == 27 { return close_type_filter(pane); }
         if matches!(key, 13 | 0x28) { select_filtered(pane); return true; }
         return false;
@@ -1511,7 +1281,7 @@ pub unsafe fn key(h: HWND, control: HWND, key: usize) -> bool {
         if ST.with_borrow(|st| st.list == control) && close_type_filter(0) { return true; }
     }
     if control == address {
-        if key == 13 { right_action(h, RIGHT_GO); return true; }
+        if key == 13 { SendMessageW(h, WM_GO, 13 | (1 << 16), 0); return true; }
         if key == 27 { SetFocus(right); return true; }
     }
     if let Some(shelf) = shelf_of(control) {
@@ -1526,34 +1296,13 @@ pub unsafe fn key(h: HWND, control: HWND, key: usize) -> bool {
             return true;
         }
     }
-    if control != right { return false; }
-    let selected = put(right, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-    if right_dir().is_some_and(|p| is_pc(&p)) && GetKeyState(VK_CONTROL as i32) < 0 && matches!(key, 0x43 | 0x58 | 0x56 | 0x46) { return true; }
-    match key {
-        0x4c if GetKeyState(VK_CONTROL as i32) < 0 => focus_address(false),
-        0x46 if GetKeyState(VK_CONTROL as i32) < 0 => { start_type(h, 1, 0); },
-        0x54 if GetKeyState(VK_CONTROL as i32) < 0 => chrome_action(h, 3, 0),
-        0x57 if GetKeyState(VK_CONTROL as i32) < 0 => {
-            if let Some(active) = with(|w| w.active) { chrome_action(h, 2, active); }
-        },
-        0x71 => chrome_action(h, 13, 0),
-        0x2e => chrome_action(h, 14, 0),
-        13 => right_open(h, selected as usize),
-        8 => right_action(h, RIGHT_UP),
-        0x74 => right_action(h, REFRESH),
-        0x56 if GetKeyState(VK_CONTROL as i32) < 0 => if let Some(dir) = right_dir() { paste(h, &dir); right_action(h, REFRESH); },
-        0x43 | 0x58 if GetKeyState(VK_CONTROL as i32) < 0 => if let Some((p, _)) = picked_right(selected as usize) {
-            let _ = sh::clip_set(h, &[p], key == 0x58);
-        },
-        _ => return false,
-    }
-    true
+    false
 }
 
 
 pub unsafe fn sys_key(h: HWND, control: HWND, key: usize) -> bool {
     if !with(|w| control == w.right || control == w.address).unwrap_or(false) { return false; }
-    let action = match key { 0x25 => 4, 0x27 => 5, 0x26 => 6, _ => return false };
-    chrome_action(h, action, 0);
+    let action = match key { 0x25 => 1, 0x27 => 2, 0x0d => 3, 0x26 => 4, _ => return false };
+    PostMessageW(h, WM_NAV, action | (1 << 16), 0);
     true
 }

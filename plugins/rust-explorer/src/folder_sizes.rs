@@ -111,13 +111,12 @@ pub(crate) unsafe fn handle(raw: usize) {
         c.insert(job.path.clone(), (job.modified, bytes, Instant::now()));
     });
     let Some(name) = job.path.file_name().map(|s| s.to_string_lossy().into_owned()) else { return };
-    if job.pane == 1 { workspace::right_size(&name, bytes); return; }
-    let (list, entry) = ST.with_borrow_mut(|st| {
+    let (list, entry) = in_pane(job.pane, || ST.with_borrow_mut(|st| {
         let item = st.rows.iter_mut().position(|r| {
             if r.dir && r.name == name { if let Some(n) = bytes { r.size = n; } true } else { false }
         });
         (st.list, item)
-    });
+    }));
     if let Some(i) = entry { put(list, LVM_REDRAWITEMS, i, i as isize); }
 }
 
@@ -173,6 +172,7 @@ pub(crate) unsafe fn handle_capacity(hwnd: HWND, raw: usize) {
     SPACES.with_borrow_mut(|m| { m.insert(root, (data, Instant::now())); });
     let left = ST.with_borrow(|st| st.list);
     unsafe { InvalidateRect(left, ptr::null(), 0); }
-    workspace::redraw_right_list();
+    let right = in_pane(1, || ST.with_borrow(|p| p.list));
+    unsafe { InvalidateRect(right, ptr::null(), 0); }
     unsafe { InvalidateRect(hwnd, ptr::null(), 0); }
 }

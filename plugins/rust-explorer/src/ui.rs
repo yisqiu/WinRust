@@ -1,4 +1,4 @@
-﻿//! The look of the file manager window, in the same palette as topbar: the top part (tabs, back / forward / up / reload,
+//! The look of the file manager window, in the same palette as topbar: the top part (tabs, back / forward / up / reload,
 //! address pill) and the status line are painted by hand (double buffered, eased hover, click flash); the file list is the
 //! native list themed dark with taller rows. Everything is scaled by the system DPI.
 #![allow(unsafe_op_in_unsafe_fn)]
@@ -35,17 +35,17 @@ const CLOSE: i32 = 200; // + index
 const CRUMB: i32 = 400; // + index: a part of the path in the address pill
 
 thread_local! {
-    static CRUMBS: RefCell<Vec<(RECT, PathBuf)>> = const { RefCell::new(Vec::new()) }; // where each path part was painted
-    static SEARCHING: RefCell<Option<String>> = const { RefCell::new(None) }; // the list shows hits for this query
+    static CRUMBS: [RefCell<Vec<(RECT, PathBuf)>>; 2] = Default::default(); // where each path part was painted
+    static SEARCHING: [RefCell<Option<String>>; 2] = Default::default(); // the list shows hits for this query
 }
 
 /// The list shows search hits for `q` (None: a folder again); the pill says so instead of showing the path.
-pub fn set_search(q: Option<String>) { SEARCHING.set(q); }
+pub fn set_search(q: Option<String>) { SEARCHING.with(|s| s[PANE.get()].replace(q)); }
 
 /// Folder of the path part `i` of the address pill.
-pub fn crumb_path(i: usize) -> Option<PathBuf> { CRUMBS.with_borrow(|c| c.get(i).map(|x| x.1.clone())) }
+pub fn crumb_path(i: usize) -> Option<PathBuf> { CRUMBS.with(|c| c[PANE.get()].borrow().get(i).map(|x| x.1.clone())) }
 
-fn crumb_at(x: i32, y: i32) -> Option<usize> { CRUMBS.with_borrow(|c| c.iter().position(|(r, _)| inside(r, x, y))) }
+fn crumb_at(x: i32, y: i32) -> Option<usize> { CRUMBS.with(|c| c[PANE.get()].borrow().iter().position(|(r, _)| inside(r, x, y))) }
 
 /// Path parts with the folder each one opens: C:\Users\me -> [("C:", C:\), ("Users", C:\Users), ("me", C:\Users\me)].
 fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
@@ -63,10 +63,10 @@ fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
 
 thread_local! {
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
-    static HV: RefCell<HashMap<i32, (f32, u64)>> = RefCell::new(HashMap::new()); // eased hover per element: (0..1, last update)
-    static BUSY: Cell<bool> = const { Cell::new(false) }; // something is still easing: paint another frame
-    static HOT: Cell<i32> = const { Cell::new(NONE) };
-    static PRESS: Cell<(i32, u64)> = const { Cell::new((i32::MIN, 0)) };
+    static HV: [RefCell<HashMap<i32, (f32, u64)>>; 2] = Default::default(); // eased hover per element: (0..1, last update)
+    static BUSY: [Cell<bool>; 2] = const { [Cell::new(false), Cell::new(false)] }; // something is still easing: paint another frame
+    static HOT: [Cell<i32>; 2] = const { [Cell::new(NONE), Cell::new(NONE)] };
+    static PRESS: [Cell<(i32, u64)>; 2] = const { [Cell::new((i32::MIN, 0)), Cell::new((i32::MIN, 0))] };
     static BRUSH: Cell<isize> = const { Cell::new(0) }; // address box background
 }
 
@@ -96,23 +96,24 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
 fn hv(key: i32, on: bool) -> f32 {
     let t = now();
     let target = if on { 1.0 } else { 0.0 };
-    let v = HV.with_borrow_mut(|m| {
+    let v = HV.with(|items| {
+        let mut m = items[PANE.get()].borrow_mut();
         let e = m.entry(key).or_insert((0.0, t));
         let dt = t.saturating_sub(e.1).min(50) as f32;
         e.1 = t;
         e.0 = if e.0 < target { (e.0 + dt / 120.0).min(target) } else { (e.0 - dt / 200.0).max(target) };
         e.0
     });
-    if v != target { BUSY.set(true); }
+    if v != target { BUSY.with(|b| b[PANE.get()].set(true)); }
     ease(v)
 }
 
 /// 1.0 right after a click, easing to 0 over 320 ms.
 fn press_t(key: i32) -> f32 {
-    let (k, t0) = PRESS.get();
+    let (k, t0) = PRESS.with(|p| p[PANE.get()].get());
     let t = now().saturating_sub(t0) as f32 / 320.0;
     if k != key || t >= 1.0 { return 0.0; }
-    BUSY.set(true);
+    BUSY.with(|b| b[PANE.get()].set(true));
     (1.0 - t) * (1.0 - t)
 }
 
@@ -193,7 +194,7 @@ pub fn row_height(list: HWND, on: bool) {
 }
 
 thread_local! {
-    static ROWHOT: Cell<isize> = const { Cell::new(-1) }; // list row under the pointer
+    static ROWHOT: [Cell<isize>; 2] = const { [Cell::new(-1), Cell::new(-1)] }; // list row under the pointer
     static FONTS: Cell<(isize, isize)> = const { Cell::new((0, 0)) }; // (name, details) fonts of the list rows
 }
 
@@ -231,9 +232,8 @@ fn items_text(k: usize) -> String {
 pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     let cd = &*(lp as *const NMLVCUSTOMDRAW);
     let list = cd.nmcd.hdr.hwndFrom;
-    let right = workspace::is_right(list);
-    if (right && SendMessageW(list, LVM_GETVIEW, 0, 0) != LV_VIEW_DETAILS as isize)
-        || (!right && ST.with(|c| c.try_borrow().map_or(true, |s| s.thumbs))) { return CDRF_DODEFAULT as isize; }
+    if (pane_for_list(list).is_some() && SendMessageW(list, LVM_GETVIEW, 0, 0) != LV_VIEW_DETAILS as isize)
+        || ST.with(|c| c.try_borrow().map_or(true, |s| s.thumbs)) { return CDRF_DODEFAULT as isize; }
     let dc = cd.nmcd.hdc;
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
@@ -263,7 +263,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 let of = SelectObject(dc, f_big);
                 text(dc, "\u{E8B7}", rc(0, mid - sc(40), cr.right, mid + sc(10)), mix(listbg(), pal().dim, 0.5), DT_CENTER);
                 SelectObject(dc, f_txt);
-                let msg = if (right && workspace::filter().is_some()) || (!right && SEARCHING.with_borrow(|s| s.is_some())) { t!("Ничего не найдено", "Nothing found", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容") } else { t!("Эта папка пуста", "This folder is empty", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空") };
+                let msg = if SEARCHING.with(|s| s[PANE.get()].borrow().is_some()) { t!("Ничего не найдено", "Nothing found", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容") } else { t!("Эта папка пуста", "This folder is empty", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空") };
                 text(dc, msg, rc(0, mid + sc(14), cr.right, mid + sc(40)), pal().dim, DT_CENTER);
                 SelectObject(dc, of);
                 DeleteObject(f_big);
@@ -273,13 +273,13 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
         }
         CDDS_ITEMPREPAINT => {
             let i = cd.nmcd.dwItemSpec;
-            let row = if right { workspace::right_row(i) } else { ST.with(|c| {
+            let row = ST.with(|c| {
                 let mut st = c.try_borrow_mut().ok()?;
-                let State { dir, rows, .. } = &mut *st;
+                let Pane { dir, rows, .. } = &mut *st;
                 let r = rows.get_mut(i)?;
                 if r.icon < 0 && !r.hdr { r.icon = icon_of(&dir.join(&r.name), r.dir); }
                 Some((r.name.clone(), r.dir, r.time, r.size, r.icon, r.hdr))
-            }) };
+            });
             let Some((name, is_dir, time, size, icon, hdr)) = row else { return CDRF_DODEFAULT as isize };
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
             SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
@@ -299,7 +299,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 return CDRF_SKIPDEFAULT as isize;
             }
             let sel = SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32 & (LVIS_SELECTED | LVIS_DROPHILITED) != 0; // or a drag is over it
-            let hot = (if right { RIGHT_ROWHOT.get() } else { ROWHOT.get() }) == i as isize;
+            let hot = row_hot() == i as isize;
             let focus = GetFocus() == list;
             // columns from the header widths (left of the row = minus the horizontal scroll)
             let head = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
@@ -332,7 +332,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             }
             if icon >= 0 { ImageList_Draw(himl as _, icon, dc, cols[0].left + sc(16), (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
             text(dc, &shown, content, pal().text, DT_LEFT);
-            let dir = if right { workspace::right_dir().unwrap_or_default() } else { cur_dir() };
+            let dir = cur_dir();
             if is_pc(&dir) {
                 SelectObject(dc, f_det as HFONT);
                 paint_drive_space(dc, GetParent(list), p, rc(cols[3].left + sc(6), r.top, cr.right - sc(20), r.bottom));
@@ -343,7 +343,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let dim = pal().dim;
             text(dc, &friendly_date(time), rc(cols[1].left + sc(9), r.top, cols[1].right - sc(5), r.bottom), dim, DT_LEFT);
             let bytes = if is_dir {
-                folder_sizes::folder_text(GetParent(list), usize::from(right), &dir, &name, time)
+                folder_sizes::folder_text(GetParent(list), PANE.get(), &dir, &name, time)
             } else { size_text(size) };
             text(dc, &bytes, rc(cols[3].left, r.top, cols[3].right - sc(9), r.bottom), dim, DT_RIGHT);
             SelectObject(dc, of);
@@ -399,10 +399,9 @@ pub unsafe fn fit_columns(list: HWND) {
     }
 }
 
-thread_local! { static RIGHT_ROWHOT: Cell<isize> = const { Cell::new(-1) }; }
 
 /// The list row under the pointer (-1: none), kept by the list's subclass.
-pub fn row_hot() -> isize { ROWHOT.get() }
+pub fn row_hot() -> isize { ROWHOT.with(|r| r[PANE.get()].get()) }
 
 /// Repaints one row (hover moved on or off it).
 unsafe fn redraw_row(list: HWND, i: isize) {
@@ -430,7 +429,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         let mut ht: LVHITTESTINFO = std::mem::zeroed();
         ht.pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
         let i = SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
-        let old = if workspace::is_right(h) { RIGHT_ROWHOT.replace(i) } else { ROWHOT.replace(i) };
+        let old = ROWHOT.with(|r| r[usize::from(workspace::is_right(h))].replace(i));
         if old != i {
             redraw_row(h, old);
             redraw_row(h, i);
@@ -438,7 +437,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
             TrackMouseEvent(&mut tme);
         }
     } else if m == WM_MOUSELEAVE {
-        redraw_row(h, if workspace::is_right(h) { RIGHT_ROWHOT.replace(-1) } else { ROWHOT.replace(-1) });
+        redraw_row(h, ROWHOT.with(|r| r[usize::from(workspace::is_right(h))].replace(-1)));
     } else if m == WM_SETFOCUS || m == WM_KILLFOCUS {
         InvalidateRect(h, ptr::null(), 0); // the selection is accent-coloured only while the list has the focus
         if m == WM_SETFOCUS && (workspace::is_right(h) || ST.with_borrow(|st| st.list == h)) { workspace::focus_pane(GetParent(h), workspace::is_right(h)); }
@@ -466,7 +465,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                     it.pszText = buf.as_mut_ptr();
                     it.cchTextMax = 128;
                     SendMessageW(hdr, HDM_GETITEMW, i, &mut it as *mut _ as isize);
-                    let (col, asc) = if workspace::is_right(h) { workspace::right_sort() } else { (SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed)) };
+                    let (col, asc) = in_pane(usize::from(workspace::is_right(h)), sort_order);
                     let sorted = col == i;
                     let arrow = if !sorted { "" } else if asc { "  \u{2191}" } else { "  \u{2193}" };
                     let f = font(13, if sorted { 600 } else { 400 }, ui_face()) as HFONT;
@@ -588,15 +587,10 @@ fn hit(l: &Layout, x: i32, y: i32) -> i32 {
     NONE
 }
 
-thread_local! {
-    static RIGHT_HOT: Cell<i32> = const { Cell::new(NONE) };
-    static RIGHT_CRUMBS: RefCell<Vec<(RECT, PathBuf)>> = const { RefCell::new(Vec::new()) };
-}
-
 /// Puts the address box inside the pill.
 pub fn place_edit(chrome: HWND) {
     unsafe {
-        let edit = if workspace::is_chrome(chrome) { workspace::chrome_snapshot().map_or(ptr::null_mut(), |s| s.5) } else { ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit)) };
+        let edit = in_pane(usize::from(workspace::is_chrome(chrome)), || ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit)));
         if edit.is_null() { return; }
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(chrome, &mut r);
@@ -683,10 +677,9 @@ unsafe fn paint_chrome(hwnd: HWND) {
     GetClientRect(hwnd, &mut cr);
     // everything painting needs from the window state, copied out so nothing is borrowed while drawing
     if cr.right <= 0 || cr.bottom <= 0 { EndPaint(hwnd, &ps); return; }
-    let right = workspace::is_chrome(hwnd);
-    let snap = if right { workspace::chrome_snapshot() } else { ST.with(|c| c.try_borrow().ok().map(|s| (s.tabs.iter().map(label).collect::<Vec<_>>(), s.active, s.hist.pos > 0, s.hist.pos + 1 < s.hist.v.len(), s.thumbs, s.edit, s.dir.clone()))) };
+    let snap = ST.with(|c| c.try_borrow().ok().map(|s| (s.tabs.iter().map(label).collect::<Vec<_>>(), s.active, s.hist.pos > 0, s.hist.pos + 1 < s.hist.v.len(), s.thumbs, s.edit, s.dir.clone())));
     let Some((labels, active, can_back, can_fwd, thumbs, edit, dir)) = snap else { EndPaint(hwnd, &ps); return };
-    if !right { BUSY.set(false); }
+    BUSY.with(|b| b[PANE.get()].set(false));
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
     let old = SelectObject(dc, bmp);
     let bg = CreateSolidBrush(pal().bg);
@@ -696,13 +689,9 @@ unsafe fn paint_chrome(hwnd: HWND) {
     SetBkMode(dc, TRANSPARENT as i32);
     let typing = workspace::type_edit(hwnd);
     let l = layout(cr.right, labels.len(), typing.is_some());
-    let hot = if right { RIGHT_HOT.get() } else { HOT.get() };
-    let hover = |key, on| if right { if on { 1.0 } else { 0.0 } } else { hv(key, on) };
-    let light = |dc, key, rect, base: u32, to: u32, radius, on| {
-        if right {
-            if on { fill(dc, rect, to, radius); }
-        } else { glow(dc, key, rect, base, to, radius, on); }
-    };
+    let hot = HOT.with(|h| h[PANE.get()].get());
+    let hover = hv;
+    let light = glow;
     let (f_txt, f_glyph, f_small) = (font(13, 400, ui_face()) as HFONT, font(16, 400, winrust_common::style::icon_face()) as HFONT, font(12, 400, winrust_common::style::icon_face()) as HFONT);
     let of = SelectObject(dc, f_txt);
 
@@ -710,7 +699,7 @@ unsafe fn paint_chrome(hwnd: HWND) {
     for (i, t) in l.tabs.iter().enumerate() {
         let on = i == active;
         let (th, ta) = (hover(TAB + i as i32, hot == TAB + i as i32 || hot == CLOSE + i as i32), hover(1000 + i as i32, on));
-        let p = if right { 0.0 } else { press_t(TAB + i as i32) };
+        let p = press_t(TAB + i as i32);
         fill(dc, *t, mix(mix(mix(pal().bg, pal().hover, th), pal().active, ta), pal().accent, 0.35 * p), sc(8));
         if ta > 0.01 { fill(dc, rc(t.left + (t.right - t.left) / 2 - sc(12), t.bottom - sc(3), t.left + (t.right - t.left) / 2 + sc(12), t.bottom), mix(pal().active, pal().accent, ta), sc(3)); }
         SelectObject(dc, f_txt);
@@ -754,7 +743,7 @@ unsafe fn paint_chrome(hwnd: HWND) {
     fill(dc, l.pill, mix(pal().line, pal().accent, f), sc(9));
     fill(dc, rc(l.pill.left + 1, l.pill.top + 1, l.pill.right - 1, l.pill.bottom - 1), pill(), sc(8));
     SelectObject(dc, f_glyph);
-    let searching = if right { workspace::filter() } else { SEARCHING.with_borrow(|s| s.clone()) };
+    let searching = SEARCHING.with(|s| s[PANE.get()].borrow().clone());
     text(dc, if searching.is_some() { "\u{E721}" } else { "\u{E838}" }, rc(l.pill.left + sc(10), l.pill.top, l.pill.left + sc(38), l.pill.bottom), mix(pal().dim, pal().accent, f), DT_CENTER);
     // not being edited: the path as clickable parts, like Windows 11 Explorer ("C: > Users > me"); the edit box is hidden
     let mut crumbs = vec![];
@@ -793,7 +782,7 @@ unsafe fn paint_chrome(hwnd: HWND) {
             }
         }
     }
-    if right { RIGHT_CRUMBS.set(crumbs); } else { CRUMBS.set(crumbs); }
+    CRUMBS.with(|c| c[PANE.get()].replace(crumbs));
 
     fill(dc, rc(0, cr.bottom - 1, cr.right, cr.bottom), pal().line, 0); // hairline under the chrome
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
@@ -802,7 +791,7 @@ unsafe fn paint_chrome(hwnd: HWND) {
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
-    if !right && BUSY.get() { SetTimer(hwnd, 4, 16, None); } else { KillTimer(hwnd, 4); }
+    if BUSY.with(|b| b[PANE.get()].get()) { SetTimer(hwnd, 4, 16, None); } else { KillTimer(hwnd, 4); }
     EndPaint(hwnd, &ps);
 }
 
@@ -846,8 +835,8 @@ pub unsafe fn paint_status(h: HWND) {
             t!("Дата", "Date", ja: "日付", pt: "Data", zh: "日期"),
             t!("Тип", "Type", ja: "種類", pt: "Tipo", zh: "类型"),
             t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小"),
-        ][SORT_COL.load(Relaxed).min(3)];
-        let right = format!("{by} {}", if SORT_ASC.load(Relaxed) { "\u{2191}" } else { "\u{2193}" });
+        ][sort_order().0.min(3)];
+        let right = format!("{by} {}", if sort_order().1 { "\u{2191}" } else { "\u{2193}" });
         let f = font(12, 400, ui_face()) as HFONT;
         let of = SelectObject(dc, f);
         SetBkMode(dc, TRANSPARENT as i32);
@@ -870,14 +859,15 @@ pub unsafe fn status_dirty(h: HWND) {
 
 pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let right = workspace::is_chrome(h);
-    let crumb_at = |x, y| if right {
-        RIGHT_CRUMBS.with_borrow(|c| c.iter().position(|(r, _)| inside(r, x, y)))
-    } else { crumb_at(x, y) };
+    in_pane(usize::from(right), || chrome_proc(h, m, wp, lp, right))
+}
+
+unsafe fn chrome_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, right: bool) -> LRESULT {
     let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
     let layout_now = || {
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(h, &mut r);
-        layout(r.right, if right { workspace::chrome_snapshot().map_or(1, |s| s.0.len()) } else { ST.with(|c| c.try_borrow().map_or(1, |s| s.tabs.len())) }, workspace::type_edit(h).is_some())
+        layout(r.right, ST.with(|c| c.try_borrow().map_or(1, |s| s.tabs.len())), workspace::type_edit(h).is_some())
     };
     match m {
         WM_PAINT => paint_chrome(h),
@@ -888,10 +878,10 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let k = match hit(&layout_now(), x, y) { NONE => crumb_at(x, y).map_or(NONE, |i| CRUMB + i as i32), k => k };
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
-            if (if right { RIGHT_HOT.replace(k) } else { HOT.replace(k) }) != k { InvalidateRect(h, ptr::null(), 0); }
+            if HOT.with(|hot| hot[PANE.get()].replace(k)) != k { InvalidateRect(h, ptr::null(), 0); }
         }
         WM_MOUSELEAVE => {
-            if right { RIGHT_HOT.set(NONE); } else { HOT.set(NONE); }
+            HOT.with(|hot| hot[PANE.get()].set(NONE));
             InvalidateRect(h, ptr::null(), 0);
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
@@ -905,34 +895,25 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let k = hit(&l, x, y);
             if k == NONE {
                 if let Some(i) = crumb_at(x, y) {
-                    if right {
-                        if let Some(path) = RIGHT_CRUMBS.with_borrow(|c| c.get(i).map(|p| p.1.clone())) {
-                            workspace::open_right(GetParent(h), path, false);
-                        }
-                    } else {
-                        PRESS.set((CRUMB + i as i32, now()));
-                        PostMessageW(GetParent(h), WM_UI, 21, i as isize);
-                    }
+                    PRESS.with(|p| p[PANE.get()].set((CRUMB + i as i32, now())));
+                    PostMessageW(GetParent(h), WM_UI, 21 | (PANE.get() << 16), i as isize);
                 } else if inside(&l.pill, x, y) {
                     // the rest of the pill: type a path
-                    if right { workspace::focus_address(false); } else {
                     let edit = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
                     SetFocus(edit);
                     SendMessageW(edit, EM_SETSEL, 0, -1);
-                    }
                 }
                 InvalidateRect(h, ptr::null(), 0);
                 return 0;
             }
-            if !right { PRESS.set((k, now())); }
+            PRESS.with(|p| p[PANE.get()].set((k, now())));
             InvalidateRect(h, ptr::null(), 0);
             let (act, idx) = match k {
                 k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), PLUS => (3, 0),
                 k if k >= CLOSE => (2, (k - CLOSE) as isize),
                 k => (if m == WM_MBUTTONDOWN { 2 } else { 1 }, (k - TAB) as isize), // middle click on a tab closes it
             };
-            if right { workspace::chrome_action(GetParent(h), act, idx as usize); }
-            else { PostMessageW(GetParent(h), WM_UI, act, idx); }
+            PostMessageW(GetParent(h), WM_UI, act | (usize::from(right) << 16), idx);
         }
         WM_COMMAND if workspace::filter_command(lp as HWND, (wp >> 16) as u16) => { InvalidateRect(h, ptr::null(), 0); }
         WM_COMMAND if (wp >> 16) == 0x0100 || (wp >> 16) == 0x0200 => {
@@ -1108,7 +1089,7 @@ unsafe fn paint_nav(hwnd: HWND) {
     let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut cr);
-    BUSY.set(false);
+    BUSY.with(|b| b[PANE.get()].set(false));
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right.max(1), cr.bottom.max(1)));
     let old = SelectObject(dc, bmp);
     let bg = CreateSolidBrush(pal().bg);
@@ -1163,7 +1144,7 @@ unsafe fn paint_nav(hwnd: HWND) {
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
-    if BUSY.get() { SetTimer(hwnd, 4, 16, None); } else { KillTimer(hwnd, 4); }
+    if BUSY.with(|b| b[PANE.get()].get()) { SetTimer(hwnd, 4, 16, None); } else { KillTimer(hwnd, 4); }
     EndPaint(hwnd, &ps);
 }
 
@@ -1185,7 +1166,7 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONDOWN => {
             if let Some(i) = nav_hit(y) {
-                PRESS.set((5000 + i as i32, now()));
+                PRESS.with(|p| p[0].set((5000 + i as i32, now())));
                 InvalidateRect(h, ptr::null(), 0);
                 PostMessageW(GetParent(h), WM_UI, 20, i as isize);
             }
