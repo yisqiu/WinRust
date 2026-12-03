@@ -317,13 +317,10 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             SetBkMode(dc, TRANSPARENT as i32);
             let of = SelectObject(dc, f_name as HFONT);
             let p = Path::new(&name);
-            let hit_of_search = p.is_absolute(); // search hits are absolute paths: show the name, and where it lies in the type column
-            let shown = if hit_of_search { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { name.clone() };
+            let shown = list_filename(&name);
             let content = rc(cols[0].left + sc(16) + iw + sc(12), r.top, cols[0].right - sc(8), r.bottom);
             if sel || hot {
-                let mut text_bounds = rc(0, 0, 0, 0);
-                DrawTextW(dc, w(&shown).as_ptr(), -1, &mut text_bounds, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-                let end = (content.left + text_bounds.right + sc(2)).min(cols[0].right);
+                let end = name_hit_end(dc, shown, content.left, cols[0].right);
                 let color = match (sel, focus) {
                     (true, true) => mix(listbg(), pal().accent, 0.22),
                     (true, false) => mix(listbg(), pal().text, 0.10),
@@ -332,7 +329,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 fill(dc, rc(cols[0].left + sc(7), r.top + sc(2), end, r.bottom - sc(2)), color, sc(7));
             }
             if icon >= 0 { ImageList_Draw(himl as _, icon, dc, cols[0].left + sc(16), (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
-            text(dc, &shown, content, pal().text, DT_LEFT);
+            text(dc, shown, content, pal().text, DT_LEFT);
             let dir = cur_dir();
             if is_pc(&dir) {
                 SelectObject(dc, f_det as HFONT);
@@ -415,9 +412,67 @@ unsafe fn redraw_row(list: HWND, i: isize) {
     }
 }
 
+fn list_filename(name: &str) -> &str {
+    let path = Path::new(name);
+    if path.is_absolute() {
+        path.file_name().and_then(|part| part.to_str()).unwrap_or(name)
+    } else {
+        name
+    }
+}
+
+/// The right edge of the clickable name must match the painted highlight.
+unsafe fn name_hit_end(dc: HDC, name: &str, text_x: i32, column_end: i32) -> i32 {
+    let mut bounds: RECT = std::mem::zeroed();
+    DrawTextW(dc, w(name).as_ptr(), -1, &mut bounds, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    (text_x + bounds.right + sc(2)).min(column_end)
+}
+
+unsafe fn hits_row_whitespace(list: HWND, pane: usize, lp: LPARAM) -> bool {
+    let mut hit = LVHITTESTINFO {
+        pt: POINT { x: (lp & 0xffff) as i16 as i32, y: ((lp >> 16) & 0xffff) as i16 as i32 },
+        ..std::mem::zeroed()
+    };
+    let row = put(list, LVM_SUBITEMHITTEST, 0, &mut hit as *mut _ as isize);
+    let Ok(row) = usize::try_from(row) else { return false };
+    let name = in_pane(pane, || ST.with(|p| {
+        let p = p.try_borrow().ok()?;
+        p.rows.get(row).map(|r| (!r.hdr).then(|| r.name.clone()))
+    }));
+    let Some(name) = name else { return false };
+    let Some(name) = name else { return true };
+    let mut bounds = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+    if put(list, LVM_GETITEMRECT, row, &mut bounds as *mut _ as isize) == 0 { return false; }
+    let head = put(list, LVM_GETHEADER, 0, 0) as HWND;
+    let mut column: RECT = std::mem::zeroed();
+    if put(head, HDM_GETITEMRECT, 0, &mut column as *mut _ as isize) == 0 { return false; }
+    let left = bounds.left + column.left;
+    let right = bounds.left + column.right;
+    if hit.pt.x < left + sc(7) || hit.pt.x >= right { return true; }
+    let images = put(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
+    let (mut iw, mut ih) = (0, 0);
+    ImageList_GetIconSize(images as _, &mut iw, &mut ih);
+    if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
+    let dc = GetDC(list);
+    if dc.is_null() { return false; }
+    let old = SelectObject(dc, FONTS.get().0 as HFONT);
+    let end = name_hit_end(dc, list_filename(&name), left + sc(16) + iw + sc(12), right);
+    SelectObject(dc, old);
+    ReleaseDC(list, dc);
+    hit.pt.x >= end
+}
+
 /// Column header, drawn by hand: bar colour, white / dim title, a sort arrow on the sorted column. The header reports its
 /// custom draw to its parent, the list, so the hook sits on the list.
 unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    if matches!(m, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && !desk()
+        && put(h, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize
+        && let Some(pane) = pane_for_list(h)
+        && hits_row_whitespace(h, pane, lp)
+    {
+        SetFocus(h);
+        return 0;
+    }
     if matches!(m, WM_CHAR | WM_IME_CHAR) && wp >= 33 && wp != 127
         && GetKeyState(0x11) >= 0 && GetKeyState(0x12) >= 0 && !desk() {
         let right = workspace::is_right(h);
