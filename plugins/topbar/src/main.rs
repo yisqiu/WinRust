@@ -130,7 +130,41 @@ const BAR_H: i32 = 40;
 const NONE: i32 = -1;
 const SEARCH: i32 = -10;
 const TASKVIEW: i32 = -14; // Task View button (virtual desktops), right of search (#83)
-const LEAD: i32 = 2; // slots before Start: search, Task View
+static LEADING_MASK: std::sync::OnceLock<std::sync::atomic::AtomicU8> = std::sync::OnceLock::new();
+
+fn leading_mask() -> &'static std::sync::atomic::AtomicU8 {
+    LEADING_MASK.get_or_init(|| {
+        let mask = u8::from(!appdata_file("topbar-no-search.txt").exists())
+            | (u8::from(!appdata_file("topbar-no-taskview.txt").exists()) << 1);
+        std::sync::atomic::AtomicU8::new(mask)
+    })
+}
+
+pub(crate) fn leading_shown(key: i32) -> bool {
+    leading_mask().load(Relaxed) & if key == SEARCH { 1 } else { 2 } != 0
+}
+
+pub(crate) fn toggle_leading(key: i32) {
+    let (bit, name) = if key == SEARCH { (1, "topbar-no-search.txt") } else { (2, "topbar-no-taskview.txt") };
+    let file = appdata_file(name);
+    let result = if leading_shown(key) { std::fs::write(file, "1") } else { std::fs::remove_file(file) };
+    if result.is_ok() {
+        leading_mask().fetch_xor(bit, Relaxed);
+    }
+}
+
+fn leading_buttons() -> &'static [i32] {
+    match leading_mask().load(Relaxed) {
+        1 => &[SEARCH],
+        2 => &[TASKVIEW],
+        3 => &[SEARCH, TASKVIEW],
+        _ => &[],
+    }
+}
+
+fn lead_count() -> i32 {
+    leading_buttons().len() as i32
+}
 const CLOCK: i32 = -4;
 const LANG: i32 = -6;
 const WIFI_I: i32 = -7;
@@ -1666,7 +1700,7 @@ impl Layout {
         if i == 0 {
             self.start_x
         } else {
-            let lead = if i18n::style::start_left() { LEAD - 1 } else { LEAD };
+            let lead = if i18n::style::start_left() { lead_count() - 1 } else { lead_count() };
             self.x0 + (i + lead) * (self.bw + self.gap)
         }
     }
@@ -1724,7 +1758,7 @@ unsafe fn drag_target(hwnd: HWND, x: i32, y: i32) -> Option<DragButton> {
     let (axis, length) = if vert() { (y, rect.bottom) } else { (x, rect.right) };
     let layout = layout(length);
     let count = BTNS.with_borrow(|b| b.len()) as i32;
-    let lead = if i18n::style::start_left() { LEAD - 1 } else { LEAD }; // the same slots as Layout::btn_pos
+    let lead = if i18n::style::start_left() { lead_count() - 1 } else { lead_count() }; // the same slots as Layout::btn_pos
     drag_slot(axis, layout.x0, layout.bw, layout.gap, count, layout.apps.0, lead).and_then(button_key)
 }
 
@@ -1744,11 +1778,11 @@ fn layout(w: i32) -> Layout {
     let margin = (w - apps.0) + sc(8); // keep the button group centered and clear of both sides
     let sl = i18n::style::start_left();
     let btns_len = BTNS.with_borrow(|b| b.len()) as i32;
-    let total_n = btns_len + LEAD; // + the search and Task View slots
+    let total_n = btns_len + lead_count(); // + the search and Task View slots
     let bw = (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), sc(44 + [-6, 0, 8][i18n::style::bar_size() as usize % 3]));
     let group_n = total_n - i32::from(sl);
     // centered on search + (Start if not pinned left) + pins only: opening an unpinned window adds a button on the right instead of shifting left
-    let fixed = (PINS.with_borrow(|p| p.len()) as i32 + LEAD + if sl { 0 } else { 1 }).min(group_n);
+    let fixed = (PINS.with_borrow(|p| p.len()) as i32 + lead_count() + if sl { 0 } else { 1 }).min(group_n);
     // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
     let right_limit = w - margin - (group_n * (bw + gap) - gap);
     let centered = (w - (fixed * (bw + gap) - gap)) / 2;
@@ -1760,7 +1794,7 @@ fn layout(w: i32) -> Layout {
     };
     let left_min = gear_x + sc(GEAR_X.1 + 6);
     let x0 = if i18n::style::align_left() { 0 } else { centered }.min(right_limit).max(left_min); // clear of the gear (and Start if pinned left)
-    let start_x = if sl { start_left_x } else { x0 + LEAD * (bw + gap) };
+    let start_x = if sl { start_left_x } else { x0 + lead_count() * (bw + gap) };
     Layout { gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock }
 }
 
@@ -1800,9 +1834,9 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     if x >= l.apps.0 {
         return TAPP + (x - l.apps.0) / sc(24);
     }
-    let n = BTNS.with_borrow(|b| b.len()) as i32 + LEAD - i32::from(sl);
+    let n = BTNS.with_borrow(|b| b.len()) as i32 + lead_count() - i32::from(sl);
     let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
-    if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else if i == 0 { SEARCH } else if i == 1 { TASKVIEW } else { i - LEAD + i32::from(sl) }
+    if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else if let Some(&key) = leading_buttons().get(i as usize) { key } else { i - lead_count() + i32::from(sl) }
 }
 
 // ---------- animation ----------
@@ -2322,12 +2356,13 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     SelectObject(dc, f_glyph);
     text(dc, "\u{E713}", gr, if hot == GEAR { pal().text } else { dim }, DT_CENTER);
 
-    let sb = cell(l.x0, l.bw);
-    glow(dc, SEARCH, hot == SEARCH, sb, pal().bg, pal().hover, sc(8));
-    text(dc, "\u{E721}", sb, if hot == SEARCH { pal().text } else { dim }, DT_CENTER);
-    let tb = cell(l.x0 + l.bw + l.gap, l.bw);
-    glow(dc, TASKVIEW, hot == TASKVIEW, tb, pal().bg, pal().hover, sc(8));
-    text(dc, "\u{E7C4}", tb, if hot == TASKVIEW { pal().text } else { dim }, DT_CENTER);
+    for (i, &key) in leading_buttons().iter().enumerate() {
+        let x = l.x0 + i as i32 * (l.bw + l.gap);
+        let rect = cell(x, l.bw);
+        glow(dc, key, hot == key, rect, pal().bg, pal().hover, sc(8));
+        let glyph = if key == SEARCH { "\u{E721}" } else { "\u{E7C4}" };
+        text(dc, glyph, rect, if hot == key { pal().text } else { dim }, DT_CENTER);
+    }
 
     BTNS.with_borrow(|btns| {
         for (i, b) in btns.iter().enumerate() {
@@ -2546,13 +2581,14 @@ unsafe fn paint(hwnd: HWND) {
     text(dc, "\u{E713}", gr, if hot == GEAR { pal().text } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
 
     // search button (left of Start)
-    let sb = RECT { left: l.x0, top, right: l.x0 + l.bw, bottom: bot };
-    glow(dc, SEARCH, hot == SEARCH, sb, pal().bg, pal().hover, sc(8));
     SelectObject(dc, f_glyph);
-    text(dc, "\u{E721}", sb, if hot == SEARCH { pal().text } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
-    let tb = RECT { left: l.x0 + l.bw + l.gap, top, right: l.x0 + 2 * l.bw + l.gap, bottom: bot };
-    glow(dc, TASKVIEW, hot == TASKVIEW, tb, pal().bg, pal().hover, sc(8));
-    text(dc, "\u{E7C4}", tb, if hot == TASKVIEW { pal().text } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
+    for (i, &key) in leading_buttons().iter().enumerate() {
+        let x = l.x0 + i as i32 * (l.bw + l.gap);
+        let rect = RECT { left: x, top, right: x + l.bw, bottom: bot };
+        glow(dc, key, hot == key, rect, pal().bg, pal().hover, sc(8));
+        let glyph = if key == SEARCH { "\u{E721}" } else { "\u{E7C4}" };
+        text(dc, glyph, rect, if hot == key { pal().text } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
+    }
 
     // Start, pinned apps, open windows (center)
     BTNS.with_borrow(|btns| {
@@ -3413,7 +3449,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
     (if vert() { 0 } else { bar_x_w().0 }) + match h {
         GEAR => l.gear_x + sc(GEAR_X.1 / 2),
         SEARCH => l.x0 + l.bw / 2,
-        TASKVIEW => l.x0 + (l.bw + l.gap) + l.bw / 2,
+        TASKVIEW => l.x0 + i32::from(leading_shown(SEARCH)) * (l.bw + l.gap) + l.bw / 2,
         CLOCK => (l.clock.0 + l.clock.1) / 2,
         SHOWDESK => l.clock.1 + sc(3),
         POW_R | POW_S => l.power.0 + power_keys().iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16),
