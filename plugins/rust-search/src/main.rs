@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod common;
+mod sizes;
 use common::*;
 use windows_sys::Win32::{
     Foundation::*,
@@ -39,12 +40,13 @@ const _: () = assert!(size_of::<Ent>() == 10);
 #[derive(Default)]
 struct Index {
     ents: Vec<Ent>,
+    sizes: sizes::Sizes,
     arena: Vec<u8>,
     live: usize,
     garbage: usize, // arena bytes owned by deleted/renamed entries
 }
 
-const MAGIC: &[u8; 8] = b"RSIDX001";
+const MAGIC: &[u8; 8] = b"RSIDX002";
 const REC_MASK: u64 = (1 << 48) - 1;
 const MAX_REC: usize = 1 << 28; // ignore absurd record numbers rather than allocating for them
 
@@ -153,7 +155,8 @@ impl Index {
             w.write_all(&e.len.to_le_bytes())?;
             w.write_all(&[0, 0])?;
         }
-        w.write_all(&self.arena)
+        w.write_all(&self.arena)?;
+        self.sizes.write(w)
     }
 
     /// Inverse of write_to. None for anything that is not a fully consistent snapshot: the arena is read
@@ -165,10 +168,11 @@ impl Index {
         }
         let num = |i: usize| u64::from_le_bytes(b[8 + i * 8..16 + i * 8].try_into().unwrap());
         let (jid, usn, n_ents, arena_len, live) = (num(0), num(1) as i64, num(2) as usize, num(3) as usize, num(4) as usize);
-        if n_ents > MAX_REC || b.len() != HEADER + n_ents * 12 + arena_len {
-            return None;
-        }
-        let arena = b[HEADER + n_ents * 12..].to_vec();
+        if n_ents > MAX_REC { return None; }
+        let slots_end = HEADER + n_ents * 12;
+        let arena_end = slots_end.checked_add(arena_len)?;
+        let arena = b.get(slots_end..arena_end)?.to_vec();
+        let sizes = sizes::Sizes::read(b.get(arena_end..)?, n_ents)?;
         let (mut ents, mut seen, mut used) = (Vec::with_capacity(n_ents), 0usize, 0usize);
         for c in b[HEADER..HEADER + n_ents * 12].chunks_exact(12) {
             let e = Ent { parent: u32::from_le_bytes(c[0..4].try_into().unwrap()), off: u32::from_le_bytes(c[4..8].try_into().unwrap()), len: u16::from_le_bytes(c[8..10].try_into().unwrap()) };
@@ -180,7 +184,7 @@ impl Index {
             }
             ents.push(e);
         }
-        (seen == live).then(|| (Index { ents, arena, live, garbage: arena_len.saturating_sub(used) }, jid, usn))
+        (seen == live).then(|| (Index { ents, sizes, arena, live, garbage: arena_len.saturating_sub(used) }, jid, usn))
     }
 
     /// Drop the slack left by growth; call once after the initial scan.
@@ -257,6 +261,17 @@ fn scan(h: HANDLE) -> Result<Index, String> {
             idx.insert(frn, parent, &name);
         });
     }
+}
+
+fn scan_sized(drive: char) -> Result<Index, String> {
+    let recs = winrust_common::mft::scan(drive)?;
+    let mut idx = Index::new();
+    for (&id, rec) in &recs {
+        idx.insert(u64::from(id), u64::from(rec.parent), &rec.name);
+    }
+    idx.sizes = sizes::Sizes::build(&recs, idx.ents.len());
+    idx.shrink();
+    Ok(idx)
 }
 
 fn journal(h: HANDLE) -> Result<USN_JOURNAL_DATA_V0, String> {
@@ -340,7 +355,7 @@ fn maintain(drive: char, sh: Arc<Mutex<Shared>>) {
         loop {
             match open_volume(drive).and_then(|h| {
                 // cursor first, then scan: nothing is missed
-                let r = journal(h).and_then(|j| scan(h).map(|idx| (idx, j)));
+                let r = journal(h).and_then(|j| scan_sized(drive).map(|idx| (idx, j)));
                 unsafe { CloseHandle(h) };
                 r
             }) {
@@ -396,6 +411,7 @@ fn full_path(idx: &Index, drive: char, mut rec: u32) -> String {
     let mut parts = Vec::new();
     // depth cap guards against cycles in a corrupt index
     while let Some((parent, name)) = idx.get(rec) {
+        if parent == rec { break; } // the raw MFT root refers to itself
         parts.push(name);
         rec = parent;
         if parts.len() > 256 {
@@ -507,7 +523,7 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
     // A saved snapshot is only a head start: the journal replays everything that changed since it was written.
     let (idx, usn, how) = match load_saved(drive, &j) {
         Some((idx, usn)) => (idx, usn, "loaded"),
-        None => (scan(h)?, j.NextUsn, "scanned"),
+        None => (scan_sized(drive)?, j.NextUsn, "scanned"),
     };
     unsafe { CloseHandle(h) };
     eprintln!("{how} {} entries in {:?}, serving {}", idx.len(), t.elapsed(), pipe_name(drive));
@@ -773,8 +789,11 @@ mod tests {
         bad_magic[0] ^= 0xff;
         assert!(Index::read_from(&bad_magic).is_none(), "magic");
         let mut bad_utf8 = good.clone();
-        *bad_utf8.last_mut().unwrap() = 0xff; // last byte of the arena: not valid UTF-8 (read back unchecked otherwise)
+        bad_utf8[48 + sample().ents.len() * 12 + sample().arena.len() - 1] = 0xff; // last byte of the arena: not valid UTF-8 (read back unchecked otherwise)
         assert!(Index::read_from(&bad_utf8).is_none(), "utf-8");
+        let mut old = good.clone();
+        old[..8].copy_from_slice(b"RSIDX001");
+        assert!(Index::read_from(&old).is_none());
         let mut bad_count = good.clone();
         bad_count[8 + 4 * 8] ^= 1; // the `live` counter no longer matches the slots
         assert!(Index::read_from(&bad_count).is_none(), "live count");

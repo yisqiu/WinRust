@@ -1,0 +1,101 @@
+use std::{collections::{HashMap, VecDeque}, io::{self, Write}};
+use winrust_common::mft::{Rec, ROOT};
+
+#[derive(Default)]
+pub(super) struct Sizes {
+    // Directory slots store subtree bytes/count. File slots use MAX in the
+    // count column, leaving the two byte counts available for search results.
+    nodes: Vec<[u64; 3]>,
+}
+
+const FILE: u64 = u64::MAX;
+
+impl Sizes {
+    pub(super) fn build(recs: &HashMap<u32, Rec>, slots: usize) -> Self {
+        let mut nodes = vec![[0; 3]; slots];
+        let mut pending = vec![0u32; slots];
+        let mut queue = VecDeque::new();
+        let eligible = |id: u32| (id as usize) < slots && (id == ROOT || id >= 24);
+        for (&id, rec) in recs {
+            if !eligible(id) { continue; }
+            if !rec.dir {
+                nodes[id as usize] = [rec.logical, rec.alloc, FILE];
+            }
+            if id != ROOT && eligible(rec.parent) && recs.get(&rec.parent).is_some_and(|p| p.dir) {
+                pending[rec.parent as usize] += 1;
+            }
+        }
+        queue.extend(recs.keys().copied().filter(|&id| eligible(id) && pending[id as usize] == 0));
+
+        // One MFT record gives one contribution (including when several
+        // names refer to that record). Orphans and cycles aren't followed.
+        while let Some(id) = queue.pop_front() {
+            let parent = recs[&id].parent;
+            if id == ROOT || !eligible(parent) || !recs.get(&parent).is_some_and(|p| p.dir) {
+                continue;
+            }
+            let [logical, disk, count] = nodes[id as usize];
+            let dst = &mut nodes[parent as usize];
+            dst[0] += logical;
+            dst[1] += disk;
+            dst[2] += if count == FILE { 1 } else { count };
+            pending[parent as usize] -= 1;
+            if pending[parent as usize] == 0 { queue.push_back(parent); }
+        }
+        Self { nodes }
+    }
+
+    pub(super) fn write(&self, w: &mut impl Write) -> io::Result<()> {
+        w.write_all(&(self.nodes.len() as u64).to_le_bytes())?;
+        let mut buf = [0; 24 * 256];
+        for chunk in self.nodes.chunks(256) {
+            for (record, slot) in chunk.iter().zip(buf.chunks_exact_mut(24)) {
+                for (value, cell) in record.iter().zip(slot.chunks_exact_mut(8)) {
+                    cell.copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            w.write_all(&buf[..chunk.len() * 24])?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(b: &[u8], slots: usize) -> Option<Self> {
+        let count = usize::try_from(u64::from_le_bytes(b.get(..8)?.try_into().ok()?)).ok()?;
+        let b = &b[8..];
+        if count > slots || b.len() != count.checked_mul(24)? {
+            return None;
+        }
+        let nodes = b.chunks_exact(24).map(|c| {
+            std::array::from_fn(|i| u64::from_le_bytes(c[8 * i..8 * i + 8].try_into().unwrap()))
+        }).collect();
+        Some(Self { nodes })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_totals_and_snapshot() {
+        let rec = |parent, dir, logical, alloc| Rec { parent, dir, logical, alloc, name: String::new() };
+        let recs = HashMap::from([
+            (ROOT, rec(ROOT, true, 0, 0)),
+            (8, rec(ROOT, false, 100_000, 0)),
+            (30, rec(ROOT, true, 0, 0)),
+            (31, rec(30, true, 0, 0)),
+            (32, rec(30, false, 20, 0)),
+            (33, rec(31, false, 8192, 4096)),
+            (34, rec(31, false, 0, 0)),
+        ]);
+        let sizes = Sizes::build(&recs, 35);
+        assert_eq!(sizes.nodes[ROOT as usize], [8212, 4096, 3]);
+        assert_eq!(sizes.nodes[30], [8212, 4096, 3]);
+        assert_eq!(sizes.nodes[31], [8192, 4096, 2]);
+        assert_eq!(sizes.nodes[33], [8192, 4096, FILE]);
+        let mut data = Vec::new();
+        sizes.write(&mut data).unwrap();
+        assert_eq!(Sizes::read(&data, 35).unwrap().nodes, sizes.nodes);
+        assert!(Sizes::read(&data[..data.len() - 1], 35).is_none());
+    }
+}

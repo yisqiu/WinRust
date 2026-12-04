@@ -80,12 +80,26 @@ pub fn parse(b: &mut [u8]) -> Option<(u64, Rec)> {
                 ns = n;
             }
         } else if ty == 0x80 {
-            if !nonres { logical += rd(b, o + 0x10, 4)?; }
-            else if rd(b, o + 0x10, 8)? == 0 { alloc += rd(b, o + 0x28, 8)?; logical += rd(b, o + 0x30, 8)?; }
+            let a = &b[o..o + len];
+            if let Some((eof, disk)) = unnamed_data_size(a) {
+                logical = eof;
+                alloc = disk;
+            }
         }
         o += len;
     }
     Some((base, Rec { parent, name: name.unwrap_or_default(), dir: flags & 2 != 0, alloc, logical }))
+}
+
+/// EOF and allocated clusters of the unnamed stream. Named ADS and continuation
+/// extents do not contribute to the default stream's size.
+fn unnamed_data_size(a: &[u8]) -> Option<(u64, u64)> {
+    if rd(a, 9, 1)? != 0 { return None; }
+    if rd(a, 8, 1)? == 0 { return Some((rd(a, 0x10, 4)?, 0)); }
+    if rd(a, 0x10, 8)? != 0 { return None; }
+    let flags = rd(a, 0x0c, 2)?;
+    let disk = if flags & 0x8001 != 0 { rd(a, 0x40, 8)? } else { rd(a, 0x28, 8)? };
+    Some((rd(a, 0x30, 8)?, disk))
 }
 
 pub fn merge(recs: &mut HashMap<u32, Rec>, id: u32, r: Rec) {
@@ -101,10 +115,16 @@ pub fn merge(recs: &mut HashMap<u32, Rec>, id: u32, r: Rec) {
     }
 }
 
+struct Volume(HANDLE);
+impl Drop for Volume {
+    fn drop(&mut self) { unsafe { CloseHandle(self.0); } }
+}
+
 pub fn scan(drive: char) -> Result<HashMap<u32, Rec>, String> {
     let path: Vec<u16> = format!("\\\\.\\{drive}:").encode_utf16().chain([0]).collect();
     let h = unsafe { CreateFileW(path.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, ptr::null(), OPEN_EXISTING, 0, ptr::null_mut()) };
     if h == INVALID_HANDLE_VALUE { return Err(tf!("не удалось открыть том {0}: (нужны права администратора), код {1}", "cannot open volume {0}: (run as administrator), error {1}", ja: "ボリューム {0}: を開けません (管理者として実行してください)、エラー {1}", pt: "não foi possível abrir o volume {0}: (execute como administrador), erro {1}", zh: "无法打开卷 {0}:（请以管理员身份运行），错误 {1}", drive, unsafe { GetLastError() })); }
+    let _volume = Volume(h);
     let mut vd: NTFS_VOLUME_DATA_BUFFER = unsafe { std::mem::zeroed() };
     let mut n = 0u32;
     let ok = unsafe { DeviceIoControl(h, FSCTL_GET_NTFS_VOLUME_DATA, ptr::null(), 0, &mut vd as *mut _ as _, size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32, &mut n, ptr::null_mut()) };
@@ -142,7 +162,7 @@ pub fn scan(drive: char) -> Result<HashMap<u32, Rec>, String> {
             len -= want as u64;
         }
     }
-    unsafe { CloseHandle(h) };
+    if left != 0 { return Err(format!("{drive}: MFT runlist is missing {left} bytes")); }
     recs.retain(|_, r| !r.name.is_empty()); // no $FILE_NAME anywhere (e.g. attribute list in a record we never saw)
     eprintln!("mft: {seen} slots read, {magic} with FILE magic, {} named", recs.len());
     Ok(recs)
