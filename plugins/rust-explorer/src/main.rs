@@ -1078,6 +1078,7 @@ fn icon_of(p: &PathBuf, dir: bool) -> i32 {
 /// The tabs are painted by the chrome window from State.tabs: "setting a tab's text" is just a repaint.
 fn tab_text(tab: HWND, _i: usize, _text: &str, _insert: bool) {
     if !tab.is_null() { unsafe { InvalidateRect(tab, ptr::null(), 0) }; }
+    workspace::redraw_pairs();
 }
 
 /// The text of a desktop row. Rows from the public desktop carry absolute paths: only the file name is shown, and shortcuts
@@ -1333,39 +1334,56 @@ fn col(list: HWND, i: i32, text: &str, width: i32, right: bool) {
     put(list, LVM_INSERTCOLUMNW, i as usize, &c as *const _ as isize);
 }
 
-/// Opens a new tab on the current folder.
+/// Creates one workspace tab with the current left and right folders.
 fn tab_new() {
-    let tab = ST.with_borrow_mut(|st| { st.tabs.push(st.dir.clone()); st.active = st.tabs.len() - 1; st.tab });
-    tab_text(tab, 0, "", true);
+    for pane in 0..2 {
+        in_pane(pane, || ST.with_borrow_mut(|st| {
+            let path = st.tabs.get(st.active).cloned().unwrap_or_else(|| st.dir.clone());
+            st.tabs.push(path);
+            st.active = st.tabs.len() - 1;
+        }));
+    }
+    workspace::redraw_pairs();
 }
 
-/// Opens `dir` in a new tab, staying on the current one (middle click on a folder row).
+/// Opens a folder in a background workspace tab, keeping the other side's location.
 fn tab_open(dir: PathBuf) {
-    let tab = ST.with_borrow_mut(|st| { st.tabs.push(dir); st.tab });
-    tab_text(tab, 0, "", true); // insert: the bar repaints with the new tab, the listing stays
+    let side = PANE.get();
+    for pane in 0..2 {
+        in_pane(pane, || ST.with_borrow_mut(|st| {
+            let path = if pane == side { dir.clone() } else { st.tabs.get(st.active).cloned().unwrap_or_else(|| st.dir.clone()) };
+            st.tabs.push(path);
+        }));
+    }
+    workspace::redraw_pairs();
 }
 
 fn tab_select(h: HWND, i: usize) {
-    let dir = ST.with_borrow_mut(|st| { st.active = i; st.tabs[i].clone() });
-    load(h, dir);
+    if in_pane(0, || ST.with_borrow(|st| i >= st.tabs.len())) { return; }
+    for pane in 0..2 {
+        let dir = in_pane(pane, || ST.with_borrow_mut(|st| {
+            st.active = i;
+            st.tabs[i].clone()
+        }));
+        start_pane(h, pane, dir, None);
+    }
+    workspace::redraw_pairs();
 }
 
 fn tab_close(h: HWND) { let a = ST.with_borrow(|st| st.active); tab_close_at(h, a); }
 
-/// Closes tab `i` (the last one stays). The listing changes only when the active tab was the one closed.
 fn tab_close_at(h: HWND, i: usize) {
-    let (tab, was_active) = ST.with_borrow_mut(|st| {
-        if st.tabs.len() < 2 || i >= st.tabs.len() { return (st.tab, None); }
-        st.tabs.remove(i);
-        let before = st.active;
-        st.active = if i < before { before - 1 } else { before.min(st.tabs.len() - 1) };
-        (st.tab, Some(i == before))
-    });
-    match was_active {
-        Some(true) => { let a = ST.with_borrow(|st| st.active); tab_select(h, a); }
-        Some(false) => tab_text(tab, 0, "", false),
-        None => {}
+    let (count, active) = in_pane(0, || ST.with_borrow(|st| (st.tabs.len(), st.active)));
+    if count <= 1 || i >= count { return; }
+    let next = if i < active { active - 1 } else { active.min(count - 2) };
+    for pane in 0..2 {
+        in_pane(pane, || ST.with_borrow_mut(|st| {
+            st.tabs.remove(i);
+            st.active = next;
+        }));
     }
+    if i == active { tab_select(h, next); }
+    workspace::redraw_pairs();
 }
 
 fn toggle_view(h: HWND) {

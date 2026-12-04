@@ -14,7 +14,7 @@ pub fn listbg() -> u32 { if winrust_common::style::style().light() { winrust_com
 pub fn pill() -> u32 { if winrust_common::style::style().light() { mix(pal().bg, pal().text, 0.06) } else { mix(pal().bg, 0, 0.35) } }
 pub fn off() -> u32 { mix(pal().dim, pal().bg, 0.45) }
 
-pub const CHROME_H: i32 = 88;
+pub const CHROME_H: i32 = 40;
 pub const STATUS_H: i32 = 26;
 pub const WM_UI: u32 = WM_APP + 4; // chrome -> window: wp = action (see Hit), lp = tab index
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
@@ -27,12 +27,9 @@ const UP: i32 = 3;
 const RELOAD: i32 = 4;
 const SEARCH: i32 = 5;
 const VIEW: i32 = 6;
-const PLUS: i32 = 7;
 const MORE: i32 = 8; // the folder menu
 const CMD: i32 = 10; // + 0..5: cut, copy, paste, rename, delete (Windows 11 command buttons)
 const CMD_GLYPHS: [&str; 5] = ["\u{E8C6}", "\u{E8C8}", "\u{E77F}", "\u{E8AC}", "\u{E74D}"];
-const TAB: i32 = 100; // + index
-const CLOSE: i32 = 200; // + index
 const CRUMB: i32 = 400; // + index: a part of the path in the address pill
 
 thread_local! {
@@ -597,18 +594,12 @@ unsafe fn toolbar_menu(chrome: HWND) {
     }
 }
 
-struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, find: RECT, search: RECT, view: RECT, more: RECT, cmds: Vec<RECT> }
+struct Layout { back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, find: RECT, search: RECT, view: RECT, more: RECT, cmds: Vec<RECT> }
 
 fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 
-fn layout(cw: i32, n: usize, filtering: bool) -> Layout {
-    let (ty0, ty1) = (sc(8), sc(36));
-    let tw = ((cw - sc(12) * 2 - sc(36)) / n.max(1) as i32 - sc(4)).clamp(sc(90), sc(220));
-    let tabs: Vec<RECT> = (0..n as i32).map(|i| { let l = sc(12) + i * (tw + sc(4)); rc(l, ty0, l + tw, ty1) }).collect();
-    let close = tabs.iter().map(|t| rc(t.right - sc(26), (t.top + t.bottom) / 2 - sc(10), t.right - sc(6), (t.top + t.bottom) / 2 + sc(10))).collect();
-    let px = tabs.last().map_or(sc(12), |t| t.right + sc(4));
-    let plus = rc(px, ty0 + sc(2), px + sc(26), ty1 - sc(2));
-    let (by0, by1, bs) = (sc(47), sc(75), sc(28));
+fn layout(cw: i32, filtering: bool) -> Layout {
+    let (by0, by1, bs) = (sc(5), sc(33), sc(28));
     let up = rc(sc(12), by0, sc(12) + bs, by1);
     let hidden = rc(0, 0, 0, 0);
     let mut tools = [hidden; TOOLBAR_ITEMS.len()];
@@ -629,15 +620,13 @@ fn layout(cw: i32, n: usize, filtering: bool) -> Layout {
     } else { hidden };
     let pill = rc(up.right + sc(7), by0, pos.max(up.right + sc(7)), by1);
     let [back, fwd, reload, search, view, more] = tools;
-    Layout { tabs, close, plus, back, fwd, up, reload, pill, find, search, view, more, cmds: Vec::new() }
+    Layout { back, fwd, up, reload, pill, find, search, view, more, cmds: Vec::new() }
 }
 
 fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
 
 fn hit(l: &Layout, x: i32, y: i32) -> i32 {
-    for (i, c) in l.close.iter().enumerate() { if inside(c, x, y) && l.tabs.len() > 1 { return CLOSE + i as i32; } }
-    for (i, t) in l.tabs.iter().enumerate() { if inside(t, x, y) { return TAB + i as i32; } }
-    for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (RELOAD, &l.reload), (SEARCH, &l.search), (VIEW, &l.view), (MORE, &l.more), (PLUS, &l.plus)] {
+    for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (RELOAD, &l.reload), (SEARCH, &l.search), (VIEW, &l.view), (MORE, &l.more)] {
         if inside(r, x, y) { return k; }
     }
     for (i, r) in l.cmds.iter().enumerate() { if inside(r, x, y) { return CMD + i as i32; } }
@@ -652,7 +641,7 @@ pub fn place_edit(chrome: HWND) {
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(chrome, &mut r);
         let input = workspace::type_edit(chrome);
-        let layout = layout(r.right, 1, input.is_some());
+        let layout = layout(r.right, input.is_some());
         if let Some(input) = input {
             let f = layout.find;
             let ht = sc(20);
@@ -734,8 +723,8 @@ unsafe fn paint_chrome(hwnd: HWND) {
     GetClientRect(hwnd, &mut cr);
     // everything painting needs from the window state, copied out so nothing is borrowed while drawing
     if cr.right <= 0 || cr.bottom <= 0 { EndPaint(hwnd, &ps); return; }
-    let snap = ST.with(|c| c.try_borrow().ok().map(|s| (s.tabs.iter().map(label).collect::<Vec<_>>(), s.active, s.hist.pos > 0, s.hist.pos + 1 < s.hist.v.len(), s.thumbs, s.edit, s.dir.clone())));
-    let Some((labels, active, can_back, can_fwd, thumbs, edit, dir)) = snap else { EndPaint(hwnd, &ps); return };
+    let snap = ST.with(|c| c.try_borrow().ok().map(|s| (s.hist.pos > 0, s.hist.pos + 1 < s.hist.v.len(), s.thumbs, s.edit, s.dir.clone())));
+    let Some((can_back, can_fwd, thumbs, edit, dir)) = snap else { EndPaint(hwnd, &ps); return };
     BUSY.with(|b| b[PANE.get()].set(false));
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
     let old = SelectObject(dc, bmp);
@@ -745,32 +734,13 @@ unsafe fn paint_chrome(hwnd: HWND) {
     winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
     SetBkMode(dc, TRANSPARENT as i32);
     let typing = workspace::type_edit(hwnd);
-    let l = layout(cr.right, labels.len(), typing.is_some());
+    let l = layout(cr.right, typing.is_some());
     let hot = HOT.with(|h| h[PANE.get()].get());
     let hover = hv;
     let light = glow;
     let (f_txt, f_glyph, f_small) = (font(13, 400, ui_face()) as HFONT, font(16, 400, winrust_common::style::icon_face()) as HFONT, font(12, 400, winrust_common::style::icon_face()) as HFONT);
     let of = SelectObject(dc, f_txt);
 
-    // tabs
-    for (i, t) in l.tabs.iter().enumerate() {
-        let on = i == active;
-        let (th, ta) = (hover(TAB + i as i32, hot == TAB + i as i32 || hot == CLOSE + i as i32), hover(1000 + i as i32, on));
-        let p = press_t(TAB + i as i32);
-        fill(dc, *t, mix(mix(mix(pal().bg, pal().hover, th), pal().active, ta), pal().accent, 0.35 * p), sc(8));
-        if ta > 0.01 { fill(dc, rc(t.left + (t.right - t.left) / 2 - sc(12), t.bottom - sc(3), t.left + (t.right - t.left) / 2 + sc(12), t.bottom), mix(pal().active, pal().accent, ta), sc(3)); }
-        SelectObject(dc, f_txt);
-        text(dc, &labels[i], rc(t.left + sc(14), t.top, t.right - sc(if labels.len() > 1 { 30 } else { 10 }), t.bottom), mix(pal().dim, pal().text, ta.max(th)), DT_LEFT);
-        if labels.len() > 1 && (on || th > 0.05) {
-            let c = l.close[i];
-            light(dc, CLOSE + i as i32, c, mix(pal().bg, pal().active, ta), pal().hover, sc(6), hot == CLOSE + i as i32);
-            SelectObject(dc, f_small);
-            text(dc, "\u{E711}", c, mix(pal().dim, pal().text, if hot == CLOSE + i as i32 { 1.0 } else { 0.4 }), DT_CENTER);
-        }
-    }
-    light(dc, PLUS, l.plus, pal().bg, pal().hover, sc(6), hot == PLUS);
-    SelectObject(dc, f_small);
-    text(dc, "\u{E710}", l.plus, pal().dim, DT_CENTER);
 
     // toolbar buttons
     SelectObject(dc, f_glyph);
@@ -924,7 +894,7 @@ unsafe fn chrome_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, right: bool) -> L
     let layout_now = || {
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(h, &mut r);
-        layout(r.right, ST.with(|c| c.try_borrow().map_or(1, |s| s.tabs.len())), workspace::type_edit(h).is_some())
+        layout(r.right, workspace::type_edit(h).is_some())
     };
     match m {
         WM_PAINT => paint_chrome(h),
@@ -966,9 +936,8 @@ unsafe fn chrome_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, right: bool) -> L
             PRESS.with(|p| p[PANE.get()].set((k, now())));
             InvalidateRect(h, ptr::null(), 0);
             let (act, idx) = match k {
-                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), MORE => (23, 0), PLUS => (3, 0),
-                k if k >= CLOSE => (2, (k - CLOSE) as isize),
-                k => (if m == WM_MBUTTONDOWN { 2 } else { 1 }, (k - TAB) as isize), // middle click on a tab closes it
+                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), MORE => (23, 0),
+                _ => return 0,
             };
             PostMessageW(GetParent(h), WM_UI, act | (usize::from(right) << 16), idx);
         }
