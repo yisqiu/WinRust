@@ -239,20 +239,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
         CDDS_PREPAINT => (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize,
         CDDS_POSTPAINT => {
             let n = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0);
-            let mut last = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
-            let empty_top = if n > 0 {
-                SendMessageW(list, LVM_GETITEMRECT, n as usize - 1, &mut last as *mut _ as isize);
-                last.bottom
-            } else {
-                let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
-                GetClientRect(hdr, &mut last);
-                last.bottom
-            };
-            if empty_top >= 0 && empty_top < cr.bottom {
-                let brush = CreateSolidBrush(listbg());
-                FillRect(dc, &rc(0, empty_top, cr.right, cr.bottom), brush);
-                DeleteObject(brush);
-            }
+            paint_list_background(list, dc, listbg(), true);
             if n == 0 {
                 // an empty folder says so instead of showing a blank list
                 let (f_big, f_txt) = (font(40, 400, winrust_common::style::icon_face()) as HFONT, font(14, 400, ui_face()) as HFONT);
@@ -370,10 +357,34 @@ unsafe fn paint_drive_space(dc: HDC, hwnd: HWND, root: &Path, area: RECT) {
     text(dc, &caption, rc(area.left, bar.bottom + sc(1), area.right, area.bottom - sc(2)), pal().dim, DT_LEFT);
 }
 
+/// Paint the report view's unused area after the native control has drawn its column edges.
+pub unsafe fn paint_list_background(list: HWND, dc: HDC, background: u32, header_visible: bool) {
+    let mut client: RECT = std::mem::zeroed();
+    if GetClientRect(list, &mut client) == 0 { return; }
+    let count = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0);
+    let mut last: RECT = std::mem::zeroed();
+    if count > 0 {
+        last.left = LVIR_BOUNDS as i32;
+        if SendMessageW(list, LVM_GETITEMRECT, count as usize - 1, &mut last as *mut _ as isize) == 0 { return; }
+    } else if header_visible {
+        let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+        GetClientRect(header, &mut last);
+    }
+    let top = last.bottom.max(0);
+    if top < client.bottom {
+        let brush = CreateSolidBrush(background);
+        FillRect(dc, &rc(0, top, client.right, client.bottom), brush);
+        DeleteObject(brush);
+    }
+}
+
 pub unsafe fn fit_rail_columns(list: HWND) {
     let mut r: RECT = std::mem::zeroed();
     GetClientRect(list, &mut r);
-    SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, r.right.max(0) as isize);
+    let width = r.right.max(0) as isize;
+    if SendMessageW(list, LVM_GETCOLUMNWIDTH, 0, 0) != width {
+        SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, width);
+    }
 }
 
 pub unsafe fn compact_columns(list: HWND) {

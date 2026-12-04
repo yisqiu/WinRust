@@ -95,8 +95,17 @@ unsafe fn track_splitter(h: HWND) {
     }
 }
 
+const WM_FIT_RAIL: u32 = WM_APP + 80;
+thread_local! { static RAIL_FIT_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
 unsafe extern "system" fn rail_mouse(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent};
+    if m == WM_FIT_RAIL {
+        ui::fit_rail_columns(h);
+        RAIL_FIT_PENDING.set(false);
+        return 0;
+    }
+    if m == WM_NCDESTROY { RAIL_FIT_PENDING.set(false); }
     if matches!(m, WM_MOUSEMOVE | WM_MOUSELEAVE) {
         let hot = if m == WM_MOUSEMOVE {
             let mut hit: LVHITTESTINFO = std::mem::zeroed();
@@ -113,7 +122,17 @@ unsafe extern "system" fn rail_mouse(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _:
             InvalidateRect(h, ptr::null(), 0);
         }
     }
-    DefSubclassProc(h, m, wp, lp)
+    let result = DefSubclassProc(h, m, wp, lp);
+    if matches!(m, WM_SIZE | WM_STYLECHANGED | WM_DPICHANGED | WM_DPICHANGED_AFTERPARENT |
+        WM_VSCROLL | WM_HSCROLL | WM_MOUSEWHEEL | WM_SETFONT | WM_SETREDRAW |
+        LVM_INSERTITEMA | LVM_INSERTITEMW | LVM_DELETEITEM | LVM_DELETEALLITEMS |
+        LVM_SETIMAGELIST | LVM_SETVIEW | LVM_SETCOLUMNWIDTH)
+        && !RAIL_FIT_PENDING.replace(true)
+        && PostMessageW(h, WM_FIT_RAIL, 0, 0) == 0
+    {
+        RAIL_FIT_PENDING.set(false);
+    }
+    result
 }
 
 pub fn redraw_pairs() {
@@ -495,7 +514,6 @@ pub unsafe fn layout(cw: i32, ch: i32) -> bool {
     let rail_top = top + inset;
     let grip = ui::sc(6);
     SetWindowPos(bars[0], ptr::null_mut(), left + grip, rail_top, (middle - 2 * grip).max(0), (split - rail_top).max(0), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
-    ui::fit_rail_columns(bars[0]);
     use windows_sys::Win32::Graphics::Gdi::{RedrawWindow, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW};
     RedrawWindow(bars[0], ptr::null(), ptr::null_mut(), RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW);
     for (grip_hwnd, px) in splitters.into_iter().zip([left, x - grip]) {
@@ -1274,7 +1292,11 @@ pub unsafe fn notify(h: HWND, hdr: &NMHDR, lp: LPARAM) -> Option<LRESULT> {
         NM_CUSTOMDRAW if shelf.is_some() => {
             let data = &*(lp as *const NMLVCUSTOMDRAW);
             return Some(match data.nmcd.dwDrawStage {
-                CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
+                CDDS_PREPAINT => (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as LRESULT,
+                CDDS_POSTPAINT => {
+                    ui::paint_list_background(list, data.nmcd.hdc, ui::pal().bg, false);
+                    CDRF_DODEFAULT as LRESULT
+                }
                 CDDS_ITEMPREPAINT => draw_shortcut(data),
                 _ => CDRF_DODEFAULT as LRESULT,
             });
