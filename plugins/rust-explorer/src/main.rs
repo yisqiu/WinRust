@@ -2773,9 +2773,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         let i = a.iItem;
                         if let Ok(i) = usize::try_from(i) { open_row(h, i); }
                     }
-                    // a double click on empty space (a single one in single-click mode) goes up one folder, like QTTabBar
-                    // (#139); not on the desktop
-                    NM_CLICK | NM_DBLCLK if nm.hwndFrom == list && !desk() && (*(lp as *const NMITEMACTIVATE)).iItem < 0 && (nm.code == NM_CLICK) == single_click() => {
+                    // Empty list background goes up only on double-click, independent of item activation settings.
+                    NM_DBLCLK if nm.hwndFrom == list && !desk() && (*(lp as *const NMITEMACTIVATE)).iItem < 0 => {
                         PostMessageW(h, WM_NAV, 4 | (pane << 16), 0);
                     }
                     NM_RCLICK if nm.hwndFrom == list && is_pc(&cur_dir()) => return 1,

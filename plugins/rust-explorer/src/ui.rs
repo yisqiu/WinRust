@@ -471,6 +471,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         && hits_row_whitespace(h, pane, lp)
     {
         SetFocus(h);
+        if m == WM_LBUTTONDBLCLK { PostMessageW(GetParent(h), WM_NAV, 4 | (pane << 16), 0); }
         return 0;
     }
     if matches!(m, WM_CHAR | WM_IME_CHAR) && wp >= 33 && wp != 127
