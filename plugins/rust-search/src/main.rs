@@ -16,6 +16,7 @@ use std::{
 };
 mod common;
 mod sizes;
+mod changes;
 use common::*;
 use windows_sys::Win32::{
     Foundation::*,
@@ -211,12 +212,12 @@ fn open_volume(drive: char) -> Result<HANDLE, String> {
 }
 
 /// Calls f(frn, parent frn, reason, name) for each USN_RECORD_V2 in an ioctl reply (first 8 bytes = next cursor).
-fn records(b: &[u8], mut f: impl FnMut(u64, u64, u32, String)) {
+fn records(b: &[u8], mut f: impl FnMut(u64, u64, u32, u32, String)) {
     let mut off = 8;
     while off + 60 <= b.len() {
         let r = &b[off..];
         let len = u32::from_le_bytes(r[0..4].try_into().unwrap()) as usize;
-        if len == 0 || u16::from_le_bytes(r[4..6].try_into().unwrap()) != 2 {
+        if !(60..=r.len()).contains(&len) || u16::from_le_bytes(r[4..6].try_into().unwrap()) != 2 {
             break; // only V2 (NTFS)
         }
         let frn = u64::from_le_bytes(r[8..16].try_into().unwrap());
@@ -224,8 +225,10 @@ fn records(b: &[u8], mut f: impl FnMut(u64, u64, u32, String)) {
         let reason = u32::from_le_bytes(r[40..44].try_into().unwrap());
         let nlen = u16::from_le_bytes(r[56..58].try_into().unwrap()) as usize;
         let noff = u16::from_le_bytes(r[58..60].try_into().unwrap()) as usize;
-        let name: Vec<u16> = r[noff..noff + nlen].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        f(frn, parent, reason, String::from_utf16_lossy(&name));
+        let attrs = u32::from_le_bytes(r[52..56].try_into().unwrap());
+        let Some(bytes) = r[..len].get(noff..noff + nlen) else { break };
+        let name: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        f(frn, parent, reason, attrs, String::from_utf16_lossy(&name));
         off += len;
     }
 }
@@ -257,7 +260,7 @@ fn scan(h: HANDLE) -> Result<Index, String> {
         }
         let b = &buf[..n as usize];
         med.StartFileReferenceNumber = u64::from_le_bytes(b[..8].try_into().unwrap());
-        records(b, |frn, parent, _, name| {
+        records(b, |frn, parent, _, _, name| {
             idx.insert(frn, parent, &name);
         });
     }
@@ -312,7 +315,7 @@ fn tail(drive: char, sh: &Mutex<Shared>) {
         Ok(h) => h,
         Err(e) => return eprintln!("{e}"),
     };
-    let mask = USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE | USN_REASON_RENAME_NEW_NAME;
+    let mask = changes::REASONS;
     let mut buf = vec![0u8; 1 << 16];
     let (jid, mut usn) = {
         let g = sh.lock().unwrap();
@@ -330,16 +333,30 @@ fn tail(drive: char, sh: &Mutex<Shared>) {
             return;
         }
         let b = &buf[..n as usize];
-        usn = i64::from_le_bytes(b[..8].try_into().unwrap());
-        let mut g = sh.lock().unwrap();
-        if b.len() > 8 {
-            records(b, |frn, parent, reason, name| {
-                if reason & USN_REASON_FILE_DELETE != 0 {
-                    g.idx.remove(frn);
-                } else {
-                    g.idx.insert(frn, parent, &name);
+        let Some(next) = b.get(..8) else {
+            unsafe { CloseHandle(h); }
+            return;
+        };
+        usn = i64::from_le_bytes(next.try_into().unwrap());
+        let mut updates = Vec::new();
+        records(b, |frn, parent, reason, attrs, name| {
+            if frn & REC_MASK < 24 || reason & (mask & !USN_REASON_CLOSE) == 0 { return; }
+            let directory = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
+            let size = if directory { None } else {
+                match changes::read_size(h, frn) {
+                    Ok(size) => size,
+                    // NTFS returns ERROR_INVALID_PARAMETER for a retired
+                    // file reference; a DELETE record disambiguates the case.
+                    Err(e) if reason & USN_REASON_FILE_DELETE != 0
+                        && e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => None,
+                    Err(_) => return, // preserve last known value while file is inaccessible
                 }
-            });
+            };
+            updates.push((frn, parent, reason, name, directory, size));
+        });
+        let mut g = sh.lock().unwrap();
+        for (frn, parent, reason, name, directory, size) in updates {
+            g.idx.entry_change(frn, parent, &name, reason, directory, size);
             g.dirty = true;
         }
         g.usn = usn;
@@ -382,7 +399,7 @@ fn index_path(drive: char) -> Option<PathBuf> {
 /// The saved index and the journal position to resume from, if it still fits this volume's journal.
 fn load_saved(drive: char, j: &USN_JOURNAL_DATA_V0) -> Option<(Index, i64)> {
     let (idx, jid, usn) = Index::read_from(&fs::read(index_path(drive)?).ok()?)?;
-    (jid == j.UsnJournalID && usn >= j.FirstUsn && usn <= j.NextUsn).then_some((idx, usn))
+    changes::journal_covers(j, jid, usn).then_some((idx, usn))
 }
 
 /// Writes the snapshot (temp file + rename, so a crash never leaves a torn file) if anything changed.

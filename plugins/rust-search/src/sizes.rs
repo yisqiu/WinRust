@@ -45,6 +45,39 @@ impl Sizes {
         Self { nodes }
     }
 
+    pub(super) fn usage(&self, id: u32) -> [u64; 3] {
+        let mut u = self.nodes.get(id as usize).copied().unwrap_or_default();
+        if u[2] == FILE { u[2] = 1; }
+        u
+    }
+
+    pub(super) fn adjust(&mut self, id: u32, usage: [u64; 3], added: bool) -> bool {
+        let Some(dst) = self.nodes.get_mut(id as usize) else { return false; };
+        if dst[2] == FILE { return false; }
+        for (d, n) in dst.iter_mut().zip(usage) {
+            *d = if added { d.saturating_add(n) } else { d.saturating_sub(n) };
+        }
+        true
+    }
+
+    fn set(&mut self, id: u32, node: [u64; 3]) {
+        let id = id as usize;
+        if id >= self.nodes.len() { self.nodes.resize(id+1, [0; 3]); }
+        self.nodes[id] = node;
+    }
+
+    pub(super) fn set_file(&mut self, id: u32, logical: u64, disk: u64) {
+        self.set(id, [logical, disk, FILE]);
+    }
+
+    pub(super) fn set_directory(&mut self, id: u32) {
+        self.set(id, [0; 3]);
+    }
+
+    pub(super) fn clear(&mut self, id: u32) {
+        if let Some(node) = self.nodes.get_mut(id as usize) { *node = [0; 3]; }
+    }
+
     pub(super) fn write(&self, w: &mut impl Write) -> io::Result<()> {
         w.write_all(&(self.nodes.len() as u64).to_le_bytes())?;
         let mut buf = [0; 24 * 256];
