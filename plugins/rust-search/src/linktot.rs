@@ -2,7 +2,7 @@ use super::*;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
-pub(super) struct Links(pub(super) HashMap<u32, Vec<u32>>);
+pub(super) struct Links(pub(super) HashMap<u32, Vec<u32>>, HashMap<u32, HashSet<u32>>);
 
 impl Links {
     pub(super) fn write(&self, w: &mut impl Write) -> io::Result<()> {
@@ -36,7 +36,15 @@ impl Links {
             }
             if links.insert(id,parents).is_some() { return None; }
         }
-        b.is_empty().then_some(Self(links))
+        b.is_empty().then_some(Self(links, HashMap::new()))
+    }
+
+    fn note(&mut self, dir:u32, id:u32, add:bool) {
+        if add { self.1.entry(dir).or_default().insert(id); }
+        else if let Some(ids) = self.1.get_mut(&dir) {
+            ids.remove(&id);
+            if ids.is_empty() { self.1.remove(&dir); }
+        }
     }
 }
 
@@ -62,7 +70,10 @@ impl Index {
         };
         let mut dirs: HashSet<_> = self.chain(id,parent).into_iter().collect();
         for &p in also { dirs.extend(self.chain(id,p)); }
-        for d in dirs { self.sizes.adjust(d,usage,add); }
+        for d in dirs {
+            self.sizes.adjust(d,usage,add);
+            self.links.note(d,id,add);
+        }
     }
 
     pub(super) fn add_alias_totals(&mut self) {
@@ -78,15 +89,28 @@ impl Index {
         }
     }
 
+    pub(super) fn rebuild_link_locations(&mut self) {
+        let mut locations = HashMap::<u32,HashSet<u32>>::new();
+        for (&id, aliases) in &self.links.0 {
+            let Some((p,_)) = self.get(id) else { continue; };
+            for parent in std::iter::once(p).chain(aliases.iter().copied()) {
+                for d in self.chain(id,parent) { locations.entry(d).or_default().insert(id); }
+            }
+        }
+        self.links.1 = locations;
+    }
+
     /// Moving a directory transfers its whole total. For linked files
     /// that also have a name outside the moved tree, preserve the outside
     /// copy in old ancestors and avoid double-counting in new ancestors.
     pub(super) fn transfer_link_corrections(&mut self, dir:u32, old:u32, new:u32) {
-        if old == new || self.links.0.is_empty() { return; }
+        if old == new { return; }
+        let Some(members) = self.links.1.get(&dir).cloned() else { return; };
         let before: HashSet<_> = self.chain(dir,old).into_iter().collect();
         let after: HashSet<_> = self.chain(dir,new).into_iter().collect();
         if before == after { return; }
-        for (&id, aliases) in &self.links.0 {
+        for id in members {
+            let Some(aliases) = self.links.0.get(&id) else { continue; };
             let Some((p, _)) = self.get(id) else { continue; };
             let mut inside = false;
             let mut outside = HashSet::new();
@@ -94,13 +118,15 @@ impl Index {
                 let chain = self.chain(id,parent);
                 if chain.contains(&dir) { inside = true; } else { outside.extend(chain); }
             }
-            if !inside || outside.is_empty() { continue; }
+            if !inside { continue; }
             let usage = self.sizes.usage(id);
             for &d in before.difference(&after) {
                 if outside.contains(&d) { self.sizes.adjust(d,usage,true); }
+                else { self.links.note(d,id,false); }
             }
             for &d in after.difference(&before) {
                 if outside.contains(&d) { self.sizes.adjust(d,usage,false); }
+                self.links.note(d,id,true);
             }
         }
     }

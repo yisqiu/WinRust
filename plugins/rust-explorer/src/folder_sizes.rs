@@ -336,7 +336,9 @@ pub(crate) unsafe fn handle(raw: usize) {
     if let Some(list) = redraw {
         unsafe { InvalidateRect(list, ptr::null(), 0); }
         if option_env!("WINRUST_QA_PIPE_SUFFIX").is_some() {
-            unsafe { windows_sys::Win32::Graphics::Gdi::UpdateWindow(list); }
+            if msg.indexed && count != 0 {
+                unsafe { windows_sys::Win32::Graphics::Gdi::UpdateWindow(list); }
+            }
             qa_line(format!("PAINT pane={} dir={:?} source={} count={} elapsed_ms={:.3}",
                 msg.pane, msg.dir, if msg.indexed && count != 0 { "index" } else if msg.indexed { "offline" } else { "fallback" },
                 count, msg.started.elapsed().as_secs_f64() * 1000.));

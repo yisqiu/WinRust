@@ -10,7 +10,7 @@ use std::{
     os::windows::io::FromRawHandle,
     path::PathBuf,
     ptr,
-    sync::{Arc, Mutex},
+    sync::{Arc, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -199,6 +199,7 @@ impl Index {
         if seen != live { return None; }
         let mut idx = Index { ents, sizes, children: Default::default(), links, arena, live, garbage: arena_len.saturating_sub(used) };
         idx.rebuild_children();
+        idx.rebuild_link_locations();
         Some((idx, jid, usn))
     }
 
@@ -296,6 +297,7 @@ fn scan_sized(drive: char) -> Result<Index, String> {
         }
     }
     idx.add_alias_totals();
+    idx.rebuild_link_locations();
     idx.rebuild_children();
     idx.shrink();
     Ok(idx)
@@ -334,7 +336,7 @@ struct Shared {
 }
 
 /// Applies journal changes to the shared index. Returns only when the journal can no longer be followed.
-fn tail(drive: char, sh: &Mutex<Shared>) {
+fn tail(drive: char, sh: &RwLock<Shared>) {
     let h = match open_volume(drive) {
         Ok(h) => h,
         Err(e) => return eprintln!("{e}"),
@@ -342,7 +344,7 @@ fn tail(drive: char, sh: &Mutex<Shared>) {
     let mask = changes::REASONS;
     let mut buf = vec![0u8; 1 << 16];
     let (jid, mut usn) = {
-        let g = sh.lock().unwrap();
+        let g = sh.read().unwrap();
         (g.jid, g.usn)
     };
     loop {
@@ -382,7 +384,7 @@ fn tail(drive: char, sh: &Mutex<Shared>) {
             };
             updates.push((frn, parent, reason, name, directory, size, locations));
         });
-        let mut g = sh.lock().unwrap();
+        let mut g = sh.write().unwrap();
         for (frn, parent, reason, name, directory, size, locations) in updates {
             g.idx.apply_change(frn, parent, &name, reason, directory, size, locations);
             g.dirty = true;
@@ -393,7 +395,7 @@ fn tail(drive: char, sh: &Mutex<Shared>) {
 
 /// Keeps the index current for as long as the process lives: follow the journal, and when that is no
 /// longer possible (journal wrapped past us, recreated, volume remounted) index from scratch and go on.
-fn maintain(drive: char, sh: Arc<Mutex<Shared>>) {
+fn maintain(drive: char, sh: Arc<RwLock<Shared>>) {
     loop {
         tail(drive, &sh);
         thread::sleep(Duration::from_secs(10)); // never spin if the failure is persistent
@@ -405,7 +407,7 @@ fn maintain(drive: char, sh: Arc<Mutex<Shared>>) {
                 r
             }) {
                 Ok((idx, j)) => {
-                    *sh.lock().unwrap() = Shared { idx, jid: j.UsnJournalID, usn: j.NextUsn, dirty: true };
+                    *sh.write().unwrap() = Shared { idx, jid: j.UsnJournalID, usn: j.NextUsn, dirty: true };
                     eprintln!("index rebuilt");
                     break;
                 }
@@ -431,9 +433,9 @@ fn load_saved(drive: char, j: &USN_JOURNAL_DATA_V0) -> Option<(Index, i64)> {
 }
 
 /// Writes the snapshot (temp file + rename, so a crash never leaves a torn file) if anything changed.
-fn save(drive: char, sh: &Mutex<Shared>) {
+fn save(drive: char, sh: &RwLock<Shared>) {
     let Some(path) = index_path(drive) else { return };
-    let mut g = sh.lock().unwrap();
+    let g = sh.read().unwrap();
     if !g.dirty {
         return;
     }
@@ -444,8 +446,13 @@ fn save(drive: char, sh: &Mutex<Shared>) {
         w.flush()?;
         fs::rename(&tmp, &path)
     });
+    let position = (g.jid, g.usn);
+    drop(g);
     match r {
-        Ok(()) => g.dirty = false,
+        Ok(()) => {
+            let mut g = sh.write().unwrap();
+            if (g.jid, g.usn) == position { g.dirty = false; }
+        },
         Err(e) => eprintln!("cannot save index to {}: {e}", path.display()),
     }
 }
@@ -572,7 +579,7 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
     };
     unsafe { CloseHandle(h) };
     eprintln!("{how} {} entries in {:?}, serving {}", idx.len(), t.elapsed(), pipe_name(drive));
-    let idx = Arc::new(Mutex::new(Shared { idx, jid: j.UsnJournalID, usn, dirty: how == "scanned" }));
+    let idx = Arc::new(RwLock::new(Shared { idx, jid: j.UsnJournalID, usn, dirty: how == "scanned" }));
 
     let sh = idx.clone();
     thread::spawn(move || maintain(drive, sh));
@@ -598,10 +605,10 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
             if let Ok(n) = f.read(&mut buf) {
                 let request = String::from_utf8_lossy(&buf[..n]);
                 let out = if let Some(path) = request.strip_prefix("dirsizes\t") {
-                    idx.lock().unwrap().idx.dir_sizes(drive, path)
+                    idx.read().unwrap().idx.dir_sizes(drive, path)
                 } else {
                     let terms = split_terms(&request);
-                    if terms.is_empty() { String::new() } else { render(&idx.lock().unwrap().idx, drive, &terms) }
+                    if terms.is_empty() { String::new() } else { render(&idx.read().unwrap().idx, drive, &terms) }
                 };
                 if !out.is_empty() {
                     let _ = f.write_all(out.as_bytes());
