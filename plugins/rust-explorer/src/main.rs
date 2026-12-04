@@ -25,6 +25,7 @@ use windows_sys::Win32::{Foundation::*, Graphics::Gdi::{GetStockObject, Invalida
 mod workspace;
 mod workspace_config;
 mod rail_history;
+mod native_open;
 mod desktop_background;
 mod folder_sizes;
 mod zipx; // our own ZIP engine (deflate, inflate, container)
@@ -2537,6 +2538,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 1
             }
             WM_RESIDENT_OPEN => {
+                native_open::trace("resident received open message");
                 if wp == 0 {
                     ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
                     SetForegroundWindow(h);
@@ -2544,7 +2546,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
                 let request = Box::from_raw(wp as *mut String);
                 if let Some((dir, pick)) = parse_tab(request.strip_suffix('\0').unwrap_or(&request)) {
-                    ShowWindow(h, SW_SHOWNORMAL);
+                    SetWindowPos(h, ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW);
+                    native_open::trace(if IsWindowVisible(h) != 0 { "resident visible" } else { "resident still hidden" });
                     SetForegroundWindow(h);
                     for pane in 0..2 {
                         in_pane(pane, || {
@@ -3035,7 +3038,9 @@ fn main() {
             // where it was last closed, maximized again if it was (#71); a first start gets the default size
             let win = CreateWindowExW(0, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1000), ui::sc(660), 0 as _, 0 as _, inst, ptr::null());
             if resident {
+                ShowWindow(win, SW_HIDE);
                 SetPropW(win, w(RESIDENT_PROPERTY).as_ptr(), 1 as _);
+                native_open::start();
             } else { match saved_place() {
                 // the same API that saved it: rcNormalPosition is in work-area coordinates, which CreateWindow does not use
                 Some((max, r)) => {
