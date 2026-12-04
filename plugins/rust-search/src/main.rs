@@ -17,6 +17,9 @@ use std::{
 mod common;
 mod sizes;
 mod changes;
+mod dirpipe;
+mod hardnames;
+mod linktot;
 use common::*;
 use windows_sys::Win32::{
     Foundation::*,
@@ -42,12 +45,14 @@ const _: () = assert!(size_of::<Ent>() == 10);
 struct Index {
     ents: Vec<Ent>,
     sizes: sizes::Sizes,
+    children: dirpipe::Children,
+    links: linktot::Links,
     arena: Vec<u8>,
     live: usize,
     garbage: usize, // arena bytes owned by deleted/renamed entries
 }
 
-const MAGIC: &[u8; 8] = b"RSIDX002";
+const MAGIC: &[u8; 8] = b"RSIDX003";
 const REC_MASK: u64 = (1 << 48) - 1;
 const MAX_REC: usize = 1 << 28; // ignore absurd record numbers rather than allocating for them
 
@@ -157,7 +162,8 @@ impl Index {
             w.write_all(&[0, 0])?;
         }
         w.write_all(&self.arena)?;
-        self.sizes.write(w)
+        self.sizes.write(w)?;
+        self.links.write(w)
     }
 
     /// Inverse of write_to. None for anything that is not a fully consistent snapshot: the arena is read
@@ -173,7 +179,12 @@ impl Index {
         let slots_end = HEADER + n_ents * 12;
         let arena_end = slots_end.checked_add(arena_len)?;
         let arena = b.get(slots_end..arena_end)?.to_vec();
-        let sizes = sizes::Sizes::read(b.get(arena_end..)?, n_ents)?;
+        let tail = b.get(arena_end..)?;
+        let count = usize::try_from(u64::from_le_bytes(tail.get(..8)?.try_into().ok()?)).ok()?;
+        let split = count.checked_mul(24)?.checked_add(8)?;
+        let (size_bytes, link_bytes) = tail.split_at_checked(split)?;
+        let sizes = sizes::Sizes::read(size_bytes, n_ents)?;
+        let links = linktot::Links::read(link_bytes, n_ents)?;
         let (mut ents, mut seen, mut used) = (Vec::with_capacity(n_ents), 0usize, 0usize);
         for c in b[HEADER..HEADER + n_ents * 12].chunks_exact(12) {
             let e = Ent { parent: u32::from_le_bytes(c[0..4].try_into().unwrap()), off: u32::from_le_bytes(c[4..8].try_into().unwrap()), len: u16::from_le_bytes(c[8..10].try_into().unwrap()) };
@@ -185,7 +196,10 @@ impl Index {
             }
             ents.push(e);
         }
-        (seen == live).then(|| (Index { ents, sizes, arena, live, garbage: arena_len.saturating_sub(used) }, jid, usn))
+        if seen != live { return None; }
+        let mut idx = Index { ents, sizes, children: Default::default(), links, arena, live, garbage: arena_len.saturating_sub(used) };
+        idx.rebuild_children();
+        Some((idx, jid, usn))
     }
 
     /// Drop the slack left by growth; call once after the initial scan.
@@ -273,6 +287,16 @@ fn scan_sized(drive: char) -> Result<Index, String> {
         idx.insert(u64::from(id), u64::from(rec.parent), &rec.name);
     }
     idx.sizes = sizes::Sizes::build(&recs, idx.ents.len());
+    for (&id, rec) in &recs {
+        if !rec.dir && let Some(parents) = &rec.extra_parents {
+            let mut parents: Vec<_> = parents.iter().copied().filter(|&p| p != rec.parent && recs.get(&p).is_some_and(|r| r.dir)).collect();
+            parents.sort_unstable();
+            parents.dedup();
+            if !parents.is_empty() { idx.links.0.insert(id,parents); }
+        }
+    }
+    idx.add_alias_totals();
+    idx.rebuild_children();
     idx.shrink();
     Ok(idx)
 }
@@ -342,21 +366,25 @@ fn tail(drive: char, sh: &Mutex<Shared>) {
         records(b, |frn, parent, reason, attrs, name| {
             if frn & REC_MASK < 24 || reason & (mask & !USN_REASON_CLOSE) == 0 { return; }
             let directory = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
-            let size = if directory { None } else {
-                match changes::read_size(h, frn) {
-                    Ok(size) => size,
+            let (size, locations) = if directory { (None, None) } else {
+                let topology = reason & (USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE |
+                    USN_REASON_RENAME_NEW_NAME | USN_REASON_HARD_LINK_CHANGE) != 0;
+                let confirm = reason & (USN_REASON_HARD_LINK_CHANGE | USN_REASON_FILE_DELETE) != 0;
+                match changes::read_size(h, frn, topology, confirm) {
+                    Ok(Some((size, locations))) => (Some(size),locations),
+                    Ok(None) => (None,None),
                     // NTFS returns ERROR_INVALID_PARAMETER for a retired
                     // file reference; a DELETE record disambiguates the case.
                     Err(e) if reason & USN_REASON_FILE_DELETE != 0
-                        && e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => None,
+                        && e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => (None,None),
                     Err(_) => return, // preserve last known value while file is inaccessible
                 }
             };
-            updates.push((frn, parent, reason, name, directory, size));
+            updates.push((frn, parent, reason, name, directory, size, locations));
         });
         let mut g = sh.lock().unwrap();
-        for (frn, parent, reason, name, directory, size) in updates {
-            g.idx.entry_change(frn, parent, &name, reason, directory, size);
+        for (frn, parent, reason, name, directory, size, locations) in updates {
+            g.idx.apply_change(frn, parent, &name, reason, directory, size, locations);
             g.dirty = true;
         }
         g.usn = usn;
@@ -568,9 +596,14 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
             let mut f = ManuallyDrop::new(unsafe { File::from_raw_handle(pipe as _) });
             let mut buf = [0u8; 4096];
             if let Ok(n) = f.read(&mut buf) {
-                let terms = split_terms(&String::from_utf8_lossy(&buf[..n]));
-                if !terms.is_empty() {
-                    let out = render(&idx.lock().unwrap().idx, drive, &terms);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let out = if let Some(path) = request.strip_prefix("dirsizes\t") {
+                    idx.lock().unwrap().idx.dir_sizes(drive, path)
+                } else {
+                    let terms = split_terms(&request);
+                    if terms.is_empty() { String::new() } else { render(&idx.lock().unwrap().idx, drive, &terms) }
+                };
+                if !out.is_empty() {
                     let _ = f.write_all(out.as_bytes());
                     let _ = f.sync_all(); // FlushFileBuffers: wait until the client has read the reply
                 }

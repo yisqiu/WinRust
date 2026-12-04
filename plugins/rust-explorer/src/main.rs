@@ -1186,6 +1186,7 @@ fn apply_rows(h: HWND, dir: PathBuf, mut rows: Vec<Row>) {
         folder_sizes::populate(&dir, &mut rows);
     }
     if !desk() && PANE.get() == 0 { unsafe { SetWindowTextW(h, w(&if is_pc(&dir) { label(&dir) } else { dir.to_string_lossy().into_owned() }).as_ptr()) }; }
+    let size_rows: Vec<_> = rows.iter().filter(|r| r.dir && !r.hdr).map(|r| (r.name.clone(), r.time)).collect();
     let same = ST.with_borrow(|st| st.dir == dir); // a reload keeps the scroll (#281)
     let (list, tab, edit, active, n) = ST.with_borrow_mut(|st| {
         if let Some(t) = st.tabs.get_mut(st.active) { *t = dir.clone(); }
@@ -1209,6 +1210,7 @@ fn apply_rows(h: HWND, dir: PathBuf, mut rows: Vec<Row>) {
         put(list, LVM_DELETEALLITEMS, 0, 0);
         if desk() { desk::fill(list, n); } else { put(list, LVM_SETITEMCOUNT, n, 0); }
     }
+    folder_sizes::schedule(h, PANE.get(), &dir, &size_rows);
 }
 
 /// Asks the rust-search service of drive `d` (see plugins/rust-search): terms in, one path per line out.

@@ -9,7 +9,9 @@ pub(super) fn journal_covers(j: &USN_JOURNAL_DATA_V0, id: u64, usn: i64) -> bool
     id == j.UsnJournalID && (j.FirstUsn.max(j.LowestValidUsn)..=j.NextUsn).contains(&usn)
 }
 
-pub(super) fn read_size(volume: HANDLE, frn: u64) -> io::Result<Option<(u64, u64)>> {
+type Observed = ((u64,u64), Option<Vec<hardnames::Location>>);
+
+pub(super) fn read_size(volume: HANDLE, frn: u64, topology:bool, confirm:bool) -> io::Result<Option<Observed>> {
     let id = FILE_ID_DESCRIPTOR {
         dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
         Type: FileIdType,
@@ -41,14 +43,15 @@ pub(super) fn read_size(volume: HANDLE, frn: u64) -> io::Result<Option<(u64, u64
         } else {
             st.AllocationSize.max(0) as u64
         };
-        Ok(Some((st.EndOfFile.max(0) as u64, alloc)))
+        let paths = if topology && (st.NumberOfLinks > 1 || confirm) { hardnames::names(h,st.NumberOfLinks > 1) } else { None };
+        Ok(Some(((st.EndOfFile.max(0) as u64, alloc),paths)))
     })();
     unsafe { CloseHandle(h); }
     answer
 }
 
 impl Index {
-    fn shift_ancestors(&mut self, child: u32, mut parent: u32, usage: [u64; 3], added: bool) {
+    pub(super) fn shift_ancestors(&mut self, child: u32, mut parent: u32, usage: [u64; 3], added: bool) {
         use winrust_common::mft::ROOT;
         for _ in 0..256 {
             if parent == child { break; }
@@ -59,29 +62,48 @@ impl Index {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn entry_change(&mut self, frn: u64, parent: u64, name: &str, reason: u32, directory: bool, size: Option<(u64,u64)>) {
+        self.apply_change(frn,parent,name,reason,directory,size,None);
+    }
+
+    pub(super) fn apply_change(&mut self, frn: u64, parent: u64, name: &str, reason: u32, directory: bool,
+        size: Option<(u64,u64)>, locations: Option<Vec<hardnames::Location>>) {
         let id = (frn & REC_MASK) as u32;
         if id < 24 || id as usize >= MAX_REC { return; }
         let old = self.get(id).map(|(p, _)| p);
         if reason & USN_REASON_FILE_DELETE != 0 && size.is_none() {
             if let Some(p) = old {
                 let usage = self.sizes.usage(id);
-                self.shift_ancestors(id,p,usage,false);
+                self.adjust_linked_file(id,p,usage,false);
+                self.links.0.remove(&id);
+                self.children.remove(p,id);
                 self.sizes.clear(id);
                 self.remove(frn);
             }
             return;
         }
         if size.is_none() && !directory { return; }
-        if reason & USN_REASON_FILE_DELETE != 0 { return; } // a hard link survives
+        if reason & USN_REASON_FILE_DELETE != 0 && locations.is_none() { return; }
         let moved = reason & USN_REASON_RENAME_NEW_NAME != 0;
         let updated_parent = if moved || old.is_none() { (parent & REC_MASK) as u32 } else { old.unwrap() };
+        let (updated_parent, name) = if let Some(paths) = &locations {
+            if let Some((p,n)) = paths.iter().find(|(p,n)| *p==updated_parent && n==name)
+                .or_else(|| paths.iter().find(|(p,n)| self.get(id).is_some_and(|(prev, prev_name)| prev==*p && prev_name==n)))
+                .or_else(|| paths.first()) { (*p,n.as_str()) } else { (updated_parent,name) }
+        } else { (updated_parent,name) };
         let before = self.sizes.usage(id);
         if let Some(p) = old {
-            self.shift_ancestors(id,p,before,false);
+            self.adjust_linked_file(id,p,before,false);
         }
-        if old.is_none() || moved {
+        if old.is_none() || moved || locations.is_some() && self.get(id) != Some((updated_parent,name)) {
             self.insert(frn,u64::from(updated_parent),name);
+        }
+        if let Some(paths) = locations {
+            let mut extra: Vec<_> = paths.into_iter().map(|(p,_)| p).filter(|&p| p != updated_parent).collect();
+            extra.sort_unstable();
+            extra.dedup();
+            if extra.is_empty() { self.links.0.remove(&id); } else { self.links.0.insert(id,extra); }
         }
         if !directory {
             let (logical, disk) = size.unwrap();
@@ -89,8 +111,15 @@ impl Index {
         } else if old.is_none() {
             self.sizes.set_directory(id);
         }
+        if directory {
+            if let Some(p) = old { self.children.remove(p,id); }
+            self.children.insert(updated_parent,id);
+        }
         let after = self.sizes.usage(id);
-        self.shift_ancestors(id,updated_parent,after,true);
+        self.adjust_linked_file(id,updated_parent,after,true);
+        if directory && let Some(p) = old {
+            self.transfer_link_corrections(id,p,updated_parent);
+        }
     }
 }
 

@@ -6,7 +6,7 @@ use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*, System::{IO::Dev
 pub const MASK: u64 = 0xFFFF_FFFF_FFFF;
 pub const ROOT: u32 = 5;
 
-pub struct Rec { pub parent: u32, pub name: String, pub dir: bool, pub alloc: u64, pub logical: u64 }
+pub struct Rec { pub parent: u32, pub name: String, pub dir: bool, pub alloc: u64, pub logical: u64, pub extra_parents: Option<Box<Vec<u32>>> }
 
 pub fn rd(b: &[u8], o: usize, n: usize) -> Option<u64> {
     let s = b.get(o..o.checked_add(n)?)?;
@@ -63,6 +63,7 @@ pub fn parse(b: &mut [u8]) -> Option<(u64, Rec)> {
     let used = (rd(b, 0x18, 4)? as usize).min(b.len());
     let mut o = rd(b, 0x14, 2)? as usize;
     let (mut name, mut parent, mut ns) = (None::<String>, 0u32, 2u64);
+    let mut extra = None::<Box<Vec<u32>>>;
     let (mut alloc, mut logical) = (0u64, 0u64);
     while o + 8 <= used {
         let ty = rd(b, o, 4)?;
@@ -72,11 +73,16 @@ pub fn parse(b: &mut [u8]) -> Option<(u64, Rec)> {
         if ty == 0x30 && !nonres {
             let c = o + rd(b, o + 0x14, 2)? as usize;
             let n = rd(b, c + 0x41, 1)?;
-            if name.is_none() || (ns == 2 && n != 2) { // prefer a non-DOS name
+            let p = (rd(b, c, 8)? & MASK) as u32;
+            let replace = name.is_none() || (ns == 2 && n != 2);
+            if name.is_some() && parent != p {
+                extra.get_or_insert_with(Default::default).push(if replace { parent } else { p });
+            }
+            if replace { // prefer a non-DOS name
                 let nl = rd(b, c + 0x40, 1)? as usize;
                 let u16s: Vec<u16> = (0..nl).map(|i| rd(b, c + 0x42 + 2 * i, 2).unwrap_or(0) as u16).collect();
                 name = Some(String::from_utf16_lossy(&u16s));
-                parent = (rd(b, c, 8)? & MASK) as u32;
+                parent = p;
                 ns = n;
             }
         } else if ty == 0x80 {
@@ -88,7 +94,7 @@ pub fn parse(b: &mut [u8]) -> Option<(u64, Rec)> {
         }
         o += len;
     }
-    Some((base, Rec { parent, name: name.unwrap_or_default(), dir: flags & 2 != 0, alloc, logical }))
+    Some((base, Rec { parent, name: name.unwrap_or_default(), dir: flags & 2 != 0, alloc, logical, extra_parents: extra }))
 }
 
 /// EOF and allocated clusters of the unnamed stream. Named ADS and continuation
@@ -102,12 +108,18 @@ fn unnamed_data_size(a: &[u8]) -> Option<(u64, u64)> {
     Some((rd(a, 0x30, 8)?, disk))
 }
 
-pub fn merge(recs: &mut HashMap<u32, Rec>, id: u32, r: Rec) {
+pub fn merge(recs: &mut HashMap<u32, Rec>, id: u32, mut r: Rec) {
     match recs.entry(id) {
         std::collections::hash_map::Entry::Vacant(v) => { v.insert(r); }
         std::collections::hash_map::Entry::Occupied(o) => {
             let e = o.into_mut();
             if e.name.is_empty() { e.name = r.name; e.parent = r.parent; }
+            else if !r.name.is_empty() && e.parent != r.parent {
+                e.extra_parents.get_or_insert_with(Default::default).push(r.parent);
+            }
+            if let Some(extra) = r.extra_parents.take() {
+                e.extra_parents.get_or_insert_with(Default::default).extend(*extra);
+            }
             e.dir |= r.dir;
             e.alloc += r.alloc;
             e.logical += r.logical;

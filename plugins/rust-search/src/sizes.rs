@@ -45,6 +45,10 @@ impl Sizes {
         Self { nodes }
     }
 
+    pub(super) fn is_directory(&self, id: u32) -> bool {
+        self.nodes.get(id as usize).is_some_and(|node| node[2] != FILE)
+    }
+
     pub(super) fn usage(&self, id: u32) -> [u64; 3] {
         let mut u = self.nodes.get(id as usize).copied().unwrap_or_default();
         if u[2] == FILE { u[2] = 1; }
@@ -111,7 +115,7 @@ mod tests {
 
     #[test]
     fn nested_totals_and_snapshot() {
-        let rec = |parent, dir, logical, alloc| Rec { parent, dir, logical, alloc, name: String::new() };
+        let rec = |parent, dir, logical, alloc| Rec { parent, dir, logical, alloc, name: String::new(), extra_parents: None };
         let recs = HashMap::from([
             (ROOT, rec(ROOT, true, 0, 0)),
             (8, rec(ROOT, false, 100_000, 0)),
