@@ -13,6 +13,20 @@ struct Pool {
     warming: bool,
 }
 
+impl Pool {
+    fn claim(&mut self) -> Option<(isize, String)> {
+        if self.pending.is_empty() { return None; }
+        let window = self.idle.pop()?;
+        Some((window, self.pending.pop_front().unwrap()))
+    }
+
+    fn begin_refill(&mut self) -> bool {
+        if self.warming || self.idle.len() >= SPARES { return false; }
+        self.warming = true;
+        true
+    }
+}
+
 static POOL: Mutex<Pool> = Mutex::new(Pool {
     idle: Vec::new(), active: Vec::new(), pending: VecDeque::new(), warming: false,
 });
@@ -23,9 +37,8 @@ pub fn endpoint() -> HWND {
 
 unsafe fn dispatch(pool: &mut Pool) {
     unsafe {
-        if pool.pending.is_empty() { return; }
-        let Some(window) = pool.idle.pop() else { return; };
-        let request = Box::into_raw(Box::new(pool.pending.pop_front().unwrap()));
+        let Some((window, request)) = pool.claim() else { return; };
+        let request = Box::into_raw(Box::new(request));
         if PostMessageW(window as HWND, WM_RESIDENT_OPEN, request as usize, 0) != 0 {
             pool.active.push(window);
         } else {
@@ -37,8 +50,7 @@ unsafe fn dispatch(pool: &mut Pool) {
 unsafe fn ensure_spare() {
     unsafe {
         let mut pool = POOL.lock().unwrap();
-        if pool.warming || pool.idle.len() >= SPARES { return; }
-        pool.warming = true;
+        if !pool.begin_refill() { return; }
         if std::thread::Builder::new().name("explorer-window".into()).spawn(|| {
             let start = std::time::Instant::now();
             sh::init();
@@ -91,11 +103,9 @@ unsafe extern "system" fn dispatcher(window: HWND, message: u32, wp: usize, lp: 
                         }
                         "C:\\\0\0".to_string()
                     }
-                    RESIDENT_MAGIC if !data.lpData.is_null() && data.cbData <= 256 * 1024 && data.cbData % 2 == 0 => {
+                    RESIDENT_MAGIC if !data.lpData.is_null() && data.cbData <= 256 * 1024 => {
                         let bytes = std::slice::from_raw_parts(data.lpData.cast::<u8>(), data.cbData as usize);
-                        let wide = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
-                        let request = String::from_utf16_lossy(&wide);
-                        if parse_tab(request.strip_suffix('\0').unwrap_or(&request)).is_none() { return 0; }
+                        let Some(request) = receive_resident_path(bytes) else { return 0; };
                         request
                     }
                     _ => return 0,
@@ -152,5 +162,30 @@ pub unsafe fn run(instance: HINSTANCE) {
             DestroyWindow(window);
         }
         CloseHandle(mutex);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_claimed_spare_is_replenished_without_dropping_queued_requests() {
+        let mut pool = Pool {
+            idle: (1..=SPARES as isize).collect(),
+            active: Vec::new(),
+            pending: ["first".into(), "second".into()].into(),
+            warming: false,
+        };
+        assert!(!pool.begin_refill());
+        assert_eq!(pool.claim(), Some((SPARES as isize, "first".into())));
+        assert!(pool.begin_refill());
+        assert!(!pool.begin_refill());
+        pool.idle.clear();
+        assert_eq!(pool.claim(), None);
+        pool.warming = false;
+        pool.idle.push(10);
+        assert_eq!(pool.claim(), Some((10, "second".into())));
+        assert!(pool.begin_refill());
     }
 }

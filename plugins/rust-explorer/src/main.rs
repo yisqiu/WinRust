@@ -956,11 +956,33 @@ fn resident_window() -> HWND {
 
 /// Shell folder arguments arrive as absolute paths. Forward the path without probing the filesystem.
 fn wake_resident_path(path: &Path, activate: bool) -> bool {
-    use std::os::windows::ffi::OsStrExt;
     let h = resident_window();
     if h.is_null() { return false; }
-    let mut path = path.as_os_str().encode_wide().chain([0, 0]).collect::<Vec<_>>();
+    let mut path = resident_wire_path(path);
     send_resident(h, if activate { ACTIVATE_MAGIC } else { RESIDENT_MAGIC }, &mut path)
+}
+
+fn resident_wire_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain([0, 0]).collect()
+}
+
+fn receive_resident_path(bytes: &[u8]) -> Option<String> {
+    if bytes.len() > 256 * 1024 || bytes.len() % 2 != 0 { return None; }
+    let units = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
+    let request = String::from_utf16_lossy(&units);
+    parse_tab(request.strip_suffix('\0').unwrap_or(&request))?;
+    Some(request)
+}
+
+fn forward_or_start<F, R>(path: &Path, activate: bool, forward: F, cold_start: R) -> bool
+where
+    F: FnOnce(&Path, bool) -> bool,
+    R: FnOnce(),
+{
+    if forward(path, activate) { return true; }
+    cold_start();
+    false
 }
 
 fn send_resident(h: HWND, magic: usize, text: &mut [u16]) -> bool {
@@ -3016,8 +3038,11 @@ fn main() {
     let fast_path = first.as_deref().map(Path::new).filter(|p| p.is_absolute());
     let shell_request = shell_args.next().is_none() && (activate || fast_path.is_some());
     if shell_request {
-        if wake_resident_path(fast_path.unwrap_or_else(|| Path::new("")), activate) { return; }
-        RESTART_RESIDENT.set(true);
+        if forward_or_start(fast_path.unwrap_or_else(|| Path::new("")), activate,
+            wake_resident_path, || RESTART_RESIDENT.set(true))
+        {
+            return;
+        }
     }
 
     let bin = bin_wanted();
@@ -3133,6 +3158,31 @@ unsafe fn browser_message_loop() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resident_path_round_trips_through_the_copydata_payload() {
+        use std::path::Path;
+        let path = Path::new(r"D:\资料\含空格的 路径");
+        let bytes = super::resident_wire_path(path).into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let request = super::receive_resident_path(&bytes).expect("valid folder request");
+        assert_eq!(super::parse_tab(request.strip_suffix('\0').unwrap()), Some((path.into(), None)));
+        assert!(super::receive_resident_path(&[0, 0]).is_none());
+        assert!(super::receive_resident_path(&[1]).is_none());
+    }
+
+    #[test]
+    fn an_unavailable_resident_leaves_the_folder_open_to_the_cold_path() {
+        use std::path::Path;
+        let path = Path::new(r"D:\docs");
+        let fallback = std::cell::Cell::new(0);
+        assert!(!super::forward_or_start(path, false, |got, activate| {
+            assert_eq!(got, path);
+            assert!(!activate);
+            false
+        }, || fallback.set(fallback.get() + 1)));
+        assert!(super::forward_or_start(path, false, |_, _| true, || fallback.set(fallback.get() + 1)));
+        assert_eq!(fallback.get(), 1);
+    }
+
     #[test]
     fn a_tab_request_names_the_folder_and_the_file() {
         assert_eq!(super::parse_tab("C:\\a\0b.txt"), Some(("C:\\a".into(), Some("b.txt".into()))));
