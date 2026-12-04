@@ -5,7 +5,7 @@
 //! Only a window that already exists when the app calls is found: when there is none, Windows starts the folder's handler and
 //! waits 20 s for a window of its own that never comes. So the always-running desktop process also registers stand-ins for
 //! the common folders (Downloads...); their `SelectItem` opens a real window on the file.
-use std::{cell::RefCell, ffi::c_void, os::windows::{ffi::OsStrExt, process::CommandExt}, path::{Path, PathBuf}, sync::Mutex};
+use std::{cell::RefCell, ffi::c_void, os::windows::{ffi::OsStrExt, process::CommandExt}, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 use windows::{
     core::*,
     Win32::{
@@ -20,12 +20,12 @@ pub const WM_SHELL_SELECT: u32 = WM_APP + 6;
 
 struct Reg { sw: IShellWindows, cookie: i32, live: bool, desktop_pidl: bool } // live: the window whose folder changes (not a stand-in)
 thread_local! { static REG: RefCell<Vec<Reg>> = const { RefCell::new(Vec::new()) }; }
-static DIR: Mutex<String> = Mutex::new(String::new());
+type Directory = Arc<Mutex<String>>;
+thread_local! { static DIR: Directory = Directory::default(); }
 
 fn nope<T>() -> Result<T> { Err(E_NOTIMPL.into()) }
-fn url(dir: &str) -> String { format!("file:///{}", cur(dir).replace('\\', "/")) }
+fn url(dir: &Directory) -> String { format!("file:///{}", dir.lock().unwrap().replace('\\', "/")) }
 /// The folder an entry stands for: its own, or (empty) the one the live window shows now.
-fn cur(dir: &str) -> String { if dir.is_empty() { DIR.lock().unwrap().clone() } else { dir.to_string() } }
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> { s.encode_wide().chain([0]).collect() }
 
 fn pidl_variant(dir: &Path, desktop_pidl: bool) -> Option<VARIANT> {
@@ -54,7 +54,7 @@ fn add(hwnd: isize, dir: &Path, resident: bool, desktop_pidl: bool) -> Result<()
     unsafe {
         let location = pidl_variant(dir, desktop_pidl).ok_or(E_INVALIDARG)?;
         let sw: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)?;
-        let me: IWebBrowser2 = Browser { hwnd, dir: if resident { dir.to_string_lossy().into_owned() } else { String::new() }, resident }.into();
+        let me: IWebBrowser2 = Browser { hwnd, dir: if resident { Arc::new(Mutex::new(dir.to_string_lossy().into_owned())) } else { DIR.with(Clone::clone) }, resident }.into();
         let cookie = sw.Register(&me.cast::<IDispatch>()?, hwnd as i32, SWC_BROWSER)?;
         if let Err(err) = sw.OnNavigate(cookie, &location) {
             let _ = sw.Revoke(cookie);
@@ -67,7 +67,8 @@ fn add(hwnd: isize, dir: &Path, resident: bool, desktop_pidl: bool) -> Result<()
 
 /// Registers the window (call once, after the folder is shown, on the UI thread).
 pub fn register(hwnd: isize) {
-    let dir = DIR.lock().unwrap().clone();
+    if REG.with_borrow(|entries| entries.iter().any(|entry| entry.live)) { return; }
+    let dir = DIR.with(|dir| dir.lock().unwrap().clone());
     // Keep the canonical ID for other shell callers, and the desktop-parsed ID for Chromium.
     for desktop_pidl in [false, true] {
         let _ = add(hwnd, Path::new(&dir), false, desktop_pidl);
@@ -89,7 +90,7 @@ pub fn register_resident(dirs: &[PathBuf]) {
 
 /// The window now shows `dir`: the shell matches later requests against it.
 pub fn navigated(dir: &Path) {
-    *DIR.lock().unwrap() = dir.to_string_lossy().into_owned();
+    DIR.with(|current| *current.lock().unwrap() = dir.to_string_lossy().into_owned());
     REG.with_borrow(|rs| {
         for r in rs.iter().filter(|r| r.live) {
             if let Some(location) = pidl_variant(dir, r.desktop_pidl) {
@@ -104,7 +105,7 @@ pub fn revoke() {
 }
 
 #[implement(IWebBrowser2)]
-struct Browser { hwnd: isize, dir: String, resident: bool }
+struct Browser { hwnd: isize, dir: Directory, resident: bool }
 impl IDispatch_Impl for Browser_Impl {
     fn GetTypeInfoCount(&self) -> Result<u32> { Ok(0) }
     fn GetTypeInfo(&self, _: u32, _: u32) -> Result<ITypeInfo> { nope() }
@@ -114,7 +115,7 @@ impl IDispatch_Impl for Browser_Impl {
 
 /// What `Document` returns: only the folder-view service is answered.
 #[implement(IDispatch, IServiceProvider)]
-struct Doc { hwnd: isize, dir: String, resident: bool }
+struct Doc { hwnd: isize, dir: Directory, resident: bool }
 impl IDispatch_Impl for Doc_Impl {
     fn GetTypeInfoCount(&self) -> Result<u32> { Ok(0) }
     fn GetTypeInfo(&self, _: u32, _: u32) -> Result<ITypeInfo> { nope() }
@@ -130,7 +131,7 @@ impl IServiceProvider_Impl for Doc_Impl {
 }
 
 #[implement(IShellView)]
-struct View { hwnd: isize, dir: String, resident: bool }
+struct View { hwnd: isize, dir: Directory, resident: bool }
 impl IOleWindow_Impl for View_Impl {
     fn GetWindow(&self) -> Result<HWND> { Ok(HWND(self.hwnd as *mut c_void)) }
     fn ContextSensitiveHelp(&self, _: BOOL) -> Result<()> { Ok(()) }
@@ -147,7 +148,8 @@ impl IShellView_Impl for View_Impl {
     fn SaveViewState(&self) -> Result<()> { Ok(()) }
     fn SelectItem(&self, pidl: *const ITEMIDLIST, _flags: u32) -> Result<()> {
        
-        let path = item_path(pidl, &cur(&self.dir)).ok_or(E_FAIL)?;
+        let dir = self.dir.lock().unwrap().clone();
+        let path = item_path(pidl, &dir).ok_or(E_FAIL)?;
         if self.resident {
             let exe = std::env::current_exe().map_err(|_| E_FAIL)?;
             std::process::Command::new(exe).raw_arg(format!("/select,\"{}\"", path.display())).spawn().map_err(|_| E_FAIL)?;

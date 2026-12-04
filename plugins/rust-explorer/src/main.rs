@@ -26,6 +26,7 @@ mod workspace;
 mod workspace_config;
 mod rail_history;
 mod native_open;
+mod resident_pool;
 mod desktop_background;
 mod folder_sizes;
 mod zipx; // our own ZIP engine (deflate, inflate, container)
@@ -155,8 +156,14 @@ fn desk_bottom() -> i32 {
 }
 const THUMB: i32 = 96;
 const WM_THUMB: u32 = WM_APP + 2; // worker -> UI: wp = Box<(era, row, HBITMAP)>
-static GEN: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2]; // bumped on every new listing; stale thumbnails are dropped
-static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(usize, u32, usize, PathBuf)>> = std::sync::OnceLock::new();
+type ThumbGeneration = std::sync::Arc<[std::sync::atomic::AtomicU32; 2]>;
+thread_local! {
+    static GEN: ThumbGeneration = std::sync::Arc::new(Default::default());
+    static TX: std::cell::OnceCell<std::sync::mpsc::Sender<(usize, u32, usize, PathBuf)>> = const { std::cell::OnceCell::new() };
+}
+fn thumb_generation(pane: usize) -> u32 {
+    GEN.with(|generation| generation[pane].load(Relaxed))
+}
 const WM_GO: u32 = WM_APP + 1; // address bar: Enter (wp 13) / Esc (wp 27)
 static EDIT_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static LABEL_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0); // the rename box (only one exists at a time)
@@ -918,9 +925,10 @@ fn give_to_open_window() -> bool {
     }
 }
 
-// The resident keeps one initialized window ready. Visible windows retain the normal
-// single-window preference and new windows can still be opened independently.
+// Find the independent dispatcher, with fallback for a previous installed resident.
 fn resident_window() -> HWND {
+    let dispatcher = resident_pool::endpoint();
+    if !dispatcher.is_null() { return dispatcher; }
     unsafe {
         let mut after = ptr::null_mut();
         let class = w("RustExplorer");
@@ -936,7 +944,7 @@ fn resident_window() -> HWND {
 fn wake_resident_path(path: &Path, activate: bool) -> bool {
     use std::os::windows::ffi::OsStrExt;
     let h = resident_window();
-    if h.is_null() || (!activate && unsafe { IsWindowVisible(h) } != 0) { return false; }
+    if h.is_null() { return false; }
     let mut path = path.as_os_str().encode_wide().chain([0, 0]).collect::<Vec<_>>();
     send_resident(h, if activate { ACTIVATE_MAGIC } else { RESIDENT_MAGIC }, &mut path)
 }
@@ -957,7 +965,7 @@ fn send_resident(h: HWND, magic: usize, text: &mut [u16]) -> bool {
 
 fn wake_resident() -> bool {
     let h = resident_window();
-    if h.is_null() || unsafe { IsWindowVisible(h) } != 0 { return false; }
+    if h.is_null() { return false; }
     let (dir, pick) = start_target();
     let dir = std::path::absolute(&dir).unwrap_or(dir);
     send_resident(h, RESIDENT_MAGIC, &mut w(&format!("{}\0{}", dir.display(), pick.unwrap_or_default())))
@@ -1149,7 +1157,7 @@ fn apply_rows(h: HWND, dir: PathBuf, mut rows: Vec<Row>) {
         (st.list, st.tab, st.edit, st.active, st.rows.len())
     });
     unsafe { SetWindowTextW(edit, w(&dir.to_string_lossy()).as_ptr()) };
-    if PANE.get() == 0 && !is_pc(&dir) { shellwin::navigated(&dir); }
+    if PANE.get() == 0 && !is_pc(&dir) { shellwin::navigated(&dir); if RESIDENT.load(Relaxed) { shellwin::register(h as isize); } }
     if !same { workspace::record_visit(&dir); }
     ui::set_search(None); // a folder again: the pill shows its path
     tab_text(tab, active, &label(&dir), false);
@@ -1251,7 +1259,7 @@ fn local_search(dir: &Path, q: &str) -> (Vec<Row>, bool, bool) {
 
 /// Drops all thumbnails and invalidates in-flight ones; call whenever the rows are replaced.
 fn reset_thumbs() {
-    GEN[PANE.get()].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    GEN.with(|generation| generation[PANE.get()].fetch_add(1, Relaxed));
     let himl = ST.with_borrow(|st| st.himl);
     unsafe { ImageList_Remove(himl as _, -1) };
 }
@@ -1567,19 +1575,23 @@ mod sh {
     }
 
     /// Background thumbnail loader: GetImage for each (era, row, path) asked for, result posted to the main window.
-    pub fn start_thumbs(main: isize) -> std::sync::mpsc::Sender<(usize, u32, usize, PathBuf)> {
+    pub fn start_thumbs(main: isize, generation: super::ThumbGeneration) -> std::sync::mpsc::Sender<(usize, u32, usize, PathBuf)> {
         let (tx, rx) = std::sync::mpsc::channel::<(usize, u32, usize, PathBuf)>();
         std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             for (pane, era, row, path) in rx {
-                if era != super::GEN[pane].load(std::sync::atomic::Ordering::Relaxed) { continue; }
+                if era != generation[pane].load(std::sync::atomic::Ordering::Relaxed) { continue; }
                 let Ok(f) = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide(&path).as_ptr()), None) else { continue };
                 let Ok(bmp) = f.GetImage(SIZE { cx: super::THUMB, cy: super::THUMB }, SIIGBF_BIGGERSIZEOK) else { continue };
                 let padded = pad(bmp.0);
                 windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp.0 as _);
                 if padded.is_null() { continue; }
                 let b = Box::new((pane, era, row, padded as isize));
-                let _ = PostMessageW(Some(HWND(main as *mut c_void)), super::WM_THUMB, WPARAM(Box::into_raw(b) as usize), LPARAM(0));
+                let payload = Box::into_raw(b);
+                if PostMessageW(Some(HWND(main as *mut c_void)), super::WM_THUMB, WPARAM(payload as usize), LPARAM(0)).is_err() {
+                    drop(Box::from_raw(payload));
+                    windows_sys::Win32::Graphics::Gdi::DeleteObject(padded);
+                }
             }
         });
         tx
@@ -2428,7 +2440,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 64, 64);
                     put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
                     put(list, LVM_SETICONSPACING, 0, ((THUMB as isize + 34) << 16) | (THUMB as isize + 24));
-                    let _ = TX.set(sh::start_thumbs(h as isize));
                     ST.with_borrow_mut(|st| st.himl = himl as isize);
                     // the same columns, in the same order, as Explorer's details view
                     col(list, 0, t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称"), ui::sc(360), false);
@@ -2456,9 +2467,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     let right = args.find(|a| a == "--right").and_then(|_| args.next()).map(PathBuf::from)
                         .unwrap_or_else(|| start.clone());
                     workspace::init(h);
-                    let request = Box::into_raw(Box::new((start, right, pick)));
-                    if PostMessageW(h, WM_START_PANES, request as usize, 0) == 0 {
-                        drop(Box::from_raw(request));
+                    if !RESIDENT.load(Relaxed) {
+                        let request = Box::into_raw(Box::new((start, right, pick)));
+                        if PostMessageW(h, WM_START_PANES, request as usize, 0) == 0 {
+                            drop(Box::from_raw(request));
+                        }
                     }
                     SendMessageW(h, WM_CHANGEUISTATE, UIS_SET as usize | ((UISF_HIDEFOCUS as usize) << 16), 0);
                 }
@@ -2467,7 +2480,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     let mut dirs: Vec<PathBuf> = [&FOLDERID_Desktop, &FOLDERID_Downloads, &FOLDERID_Documents, &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos].iter().filter_map(|id| sh::known_dir(id)).collect();
                     dirs.extend(ui::pins());
                     shellwin::register_resident(&dirs);
-                } else {
+                } else if !RESIDENT.load(Relaxed) {
                     shellwin::navigated(&cur_dir());
                     shellwin::register(h as isize);
                 }
@@ -2566,6 +2579,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 workspace_config::flush_history();
                 save_place(h);
                 ShowWindow(h, SW_HIDE);
+                shellwin::revoke();
+                if !resident_pool::recycle(h) { DestroyWindow(h); }
                 0
             }
             WM_TAB => {
@@ -2682,7 +2697,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             if it.mask & LVIF_IMAGE != 0 && *thumbs {
                                 if r.thumb == -2 {
                                     r.thumb = -1;
-                                    if let Some(tx) = TX.get() { let _ = tx.send((PANE.get(), GEN[PANE.get()].load(std::sync::atomic::Ordering::Relaxed), i, dir.join(&r.name))); }
+                                    TX.with(|sender| { let tx = sender.get_or_init(|| sh::start_thumbs(h as isize, GEN.with(Clone::clone))); let _ = tx.send((PANE.get(), thumb_generation(PANE.get()), i, dir.join(&r.name))); });
                                 }
                                 it.iImage = if r.thumb >= 0 { r.thumb } else { I_IMAGENONE };
                             } else if it.mask & LVIF_IMAGE != 0 {
@@ -2888,7 +2903,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let (pane, era, row, bmp) = *Box::from_raw(wp as *mut (usize, u32, usize, isize));
                 in_pane(pane, || {
                 let (list, himl) = ST.with_borrow(|st| (st.list, st.himl));
-                if era == GEN[pane].load(std::sync::atomic::Ordering::Relaxed) {
+                if era == thumb_generation(pane) {
                     let idx = ImageList_Add(himl as _, bmp as _, ptr::null_mut());
                     let ok = idx >= 0 && ST.with_borrow_mut(|st| st.rows.get_mut(row).map(|r| r.thumb = idx).is_some());
                     if ok { put(list, LVM_REDRAWITEMS, row, row as isize); }
@@ -3033,15 +3048,9 @@ fn main() {
             let d = CreateWindowExW(WS_EX_TOOLWINDOW, pm.as_ptr(), w("rs-desktop").as_ptr(), WS_POPUP, vx, vy, vw, vh, 0 as _, 0 as _, inst, ptr::null());
             SetWindowPos(d, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         } else {
-            let (c, a) = workspace::default_sort();
-            set_sort(c, a);
-            // where it was last closed, maximized again if it was (#71); a first start gets the default size
-            let win = CreateWindowExW(0, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1000), ui::sc(660), 0 as _, 0 as _, inst, ptr::null());
-            if resident {
-                ShowWindow(win, SW_HIDE);
-                SetPropW(win, w(RESIDENT_PROPERTY).as_ptr(), 1 as _);
-                native_open::start();
-            } else { match saved_place() {
+            if resident { return resident_pool::run(inst); }
+            let win = create_browser_window();
+            match saved_place() {
                 // the same API that saved it: rcNormalPosition is in work-area coordinates, which CreateWindow does not use
                 Some((max, r)) => {
                     let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
@@ -3051,8 +3060,24 @@ fn main() {
                     SetWindowPlacement(win, &wp);
                 }
                 None => { ShowWindow(win, SW_SHOWNORMAL); }
-            } }
+            }
         }
+        browser_message_loop();
+    }
+}
+
+unsafe fn create_browser_window() -> HWND {
+    unsafe {
+    let (column, ascending) = workspace::default_sort();
+    set_sort(column, ascending);
+    CreateWindowExW(0, w("RustExplorer").as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1000), ui::sc(660), ptr::null_mut(), ptr::null_mut(),
+        GetModuleHandleW(ptr::null()), ptr::null())
+    }
+}
+
+unsafe fn browser_message_loop() {
+    unsafe {
         let mut msg = std::mem::zeroed();
         while GetMessageW(&mut msg, 0 as _, 0, 0) > 0 {
             // Alt+Left / Right / Up / Enter arrive as WM_SYSKEYDOWN at the list, which never reports them: handle them here
