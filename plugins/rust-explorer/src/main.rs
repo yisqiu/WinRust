@@ -2452,6 +2452,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             return 0;
         }
         match m {
+            WM_NCHITTEST if !desk() => ui::caption_hit(h, wp, lp),
             WM_CHANGEUISTATE if !desk() && wp & 0xffff == UIS_CLEAR as usize
                 && (wp >> 16) & UISF_HIDEFOCUS as usize != 0 => {
                 let other = wp & !((UISF_HIDEFOCUS as usize) << 16);
@@ -2701,6 +2702,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 wp.flags |= SWP_NOACTIVATE;
                 0
             }
+            WM_DRAWITEM if !desk() && workspace::draw_caption_button(h, lp) => 1,
             WM_DRAWITEM | WM_MEASUREITEM if menu::message(h, m, lp) => 1,
             WM_INITMENUPOPUP if sh::menu_msg(m, wp, lp) => 0,
             WM_DRAWITEM | WM_MEASUREITEM if sh::menu_msg(m, wp, lp) => 1,
@@ -3150,9 +3152,17 @@ unsafe fn create_browser_window() -> HWND {
     unsafe {
     let (column, ascending) = workspace::default_sort();
     set_sort(column, ascending);
-    CreateWindowExW(0, w("RustExplorer").as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+    let window = CreateWindowExW(0, w("RustExplorer").as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1000), ui::sc(660), ptr::null_mut(), ptr::null_mut(),
-        GetModuleHandleW(ptr::null()), ptr::null())
+        GetModuleHandleW(ptr::null()), ptr::null());
+    if !window.is_null() {
+        // Overlapped windows acquire a caption at creation; remove it before the first show.
+        let style = GetWindowLongPtrW(window, GWL_STYLE);
+        SetWindowLongPtrW(window, GWL_STYLE, style & !(WS_CAPTION as isize));
+        SetWindowPos(window, ptr::null_mut(), 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    window
     }
 }
 

@@ -15,6 +15,7 @@ pub fn pill() -> u32 { if winrust_common::style::style().light() { mix(pal().bg,
 pub fn off() -> u32 { mix(pal().dim, pal().bg, 0.45) }
 
 pub const CHROME_H: i32 = 40;
+pub const TITLE_H: i32 = 35;
 pub const STATUS_H: i32 = 26;
 pub const WM_UI: u32 = WM_APP + 4; // chrome -> window: wp = action (see Hit), lp = tab index
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
@@ -122,6 +123,21 @@ pub fn font(px: i32, weight: i32, face: &str) -> isize {
 // ---------- window frame ----------
 
 /// Dark title bar in the bar's colours, rounded corners.
+pub unsafe fn caption_hit(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let native = DefWindowProcW(h, WM_NCHITTEST, wp, lp);
+    if matches!(native as u32, HTLEFT | HTRIGHT | HTTOP | HTBOTTOM | HTTOPLEFT | HTTOPRIGHT | HTBOTTOMLEFT | HTBOTTOMRIGHT |
+        HTMINBUTTON | HTMAXBUTTON | HTCLOSE | HTSYSMENU)
+    {
+        return native;
+    }
+    let mut pt = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
+    ScreenToClient(h, &mut pt);
+    if pt.y >= 0 && pt.y < sc(TITLE_H) {
+        return HTCAPTION as LRESULT;
+    }
+    HTCLIENT as LRESULT
+}
+
 pub fn dark_title(h: HWND) {
     unsafe {
         let set = |attr: u32, v: i32| { DwmSetWindowAttribute(h, attr, &v as *const _ as _, 4); };

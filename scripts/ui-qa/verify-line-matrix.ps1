@@ -16,6 +16,7 @@ public static class RxMatrix {
     [DllImport("user32")] public static extern bool ShowWindow(IntPtr h,int cmd);
     [DllImport("user32")] public static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int ht,uint flags);
     [DllImport("user32")] public static extern bool SetCursorPos(int x,int y);
+    [DllImport("user32")] public static extern void SwitchToThisWindow(IntPtr h,bool altTab);
     [DllImport("user32")] public static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32")] static extern IntPtr SendMessage(IntPtr h,uint msg,IntPtr wp,IntPtr lp);
     [DllImport("kernel32",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
@@ -159,14 +160,19 @@ foreach($count in $counts){foreach($width in $widths){foreach($icon in $sizes){
                             Start-Sleep -Milliseconds 22
                         }else{
                             $before=(RxRect $rail).L
-                            $null=[RxMatrix]::SetCursorPos($sx,$sy)
-                            Post $split 0x201 1
-                            Start-Sleep -Milliseconds 110
-                            $null=[RxMatrix]::SetCursorPos($sx+65,$sy)
-                            Post $split 0x200 1
-                            Start-Sleep -Milliseconds 115
-                            Post $split 0x202
-                            if((RxRect $rail).L -le $before+30){throw 'Simulated splitter drag did not shift the rail'}
+                            for($attempt=0;$attempt -lt 3;$attempt++){
+                                if($attempt -gt 0){[RxMatrix]::SwitchToThisWindow($h,$true)}
+                                $grip=RxRect $split
+                                $sx=$grip.L+2;$sy=$grip.T+22
+                                if(![RxMatrix]::SetCursorPos($sx,$sy)){throw 'Cannot move pointer onto the test divider'}
+                                $null=[RxLines]::SendMessage($split,0x201,1,0)
+                                if(![RxMatrix]::SetCursorPos($sx+65,$sy)){throw 'Cannot move pointer during QA drag'}
+                                $null=[RxLines]::SendMessage($split,0x200,1,0)
+                                $null=[RxLines]::SendMessage($split,0x202,0,0)
+                                if((RxRect $rail).L -gt $before+30){break}
+                                Start-Sleep -Milliseconds 140
+                            }
+                            if((RxRect $rail).L -le $before+30){throw "Simulated splitter drag did not shift the rail ($count-$width-$icon-$mode-$active)"}
                         }
                         $idlePoint=RxRect $l
                         $null=[RxMatrix]::SetCursorPos($idlePoint.L+30,$idlePoint.B-32)

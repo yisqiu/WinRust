@@ -13,6 +13,7 @@ const OPEN_RIGHT: usize = 4107;
 const RIGHT_GO: usize = 4108;
 const RIGHT_UP: usize = 4109;
 const REFRESH: usize = 4110;
+const CAPTION_FIRST: usize = 4191;
 
 #[derive(Clone)]
 struct Shortcut {
@@ -39,6 +40,7 @@ struct Workspace {
     address: HWND,
     chrome: HWND,
     pairs: HWND,
+    caption_buttons: [HWND; 3],
     bars: [HWND; 2],
     favorites: Vec<RECT>,
     favorite_scroll: i32,
@@ -153,11 +155,11 @@ fn pair_labels() -> (Vec<String>, usize) {
 unsafe extern "system" fn pairs_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     const HEIGHT: i32 = 28;
     if m == WM_ERASEBKGND { return 1; }
-    if !matches!(m, WM_PAINT | WM_LBUTTONUP | WM_MBUTTONUP) { return DefWindowProcW(h, m, wp, lp); }
+    if !matches!(m, WM_PAINT | WM_LBUTTONUP | WM_MBUTTONUP | WM_NCHITTEST) { return DefWindowProcW(h, m, wp, lp); }
     let mut r: RECT = std::mem::zeroed();
     GetClientRect(h, &mut r);
     let (labels, active) = pair_labels();
-    let width = ui::sc(195);
+    let width = ui::sc(195).min((r.right - ui::sc(68)).max(ui::sc(55)));
     let visible = ((r.right - ui::sc(70)) / width.max(1)).max(1) as usize;
     let first = active.saturating_add(1).saturating_sub(visible);
     let count = labels.len().saturating_sub(first).min(visible);
@@ -165,6 +167,13 @@ unsafe extern "system" fn pairs_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
     let tab = |index: usize| RECT { left: index as i32 * width + ui::sc(4), top: t, right: (index as i32 + 1) * width, bottom: t + ui::sc(HEIGHT) };
     let plus = tab(count);
     let more_x = plus.left + ui::sc(31);
+    if m == WM_NCHITTEST {
+        let mut point = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
+        ScreenToClient(h, &mut point);
+        let end = more_x + if labels.len() > count { ui::sc(28) } else { 0 };
+        let hit = point.y >= t && point.y < t + ui::sc(HEIGHT) && point.x >= ui::sc(4) && point.x < end;
+        return if hit { HTCLIENT as LRESULT } else { HTTRANSPARENT as LRESULT };
+    }
     if m == WM_PAINT {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let dc = BeginPaint(h, &mut ps);
@@ -441,9 +450,16 @@ pub unsafe fn init(h: HWND) {
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(pairs_proc), hInstance: GetModuleHandleW(ptr::null()),
         lpszClassName: name.as_ptr(), hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW), ..std::mem::zeroed() });
     let pairs = child(h, "RxPairs", "", 0, 0);
+    let caption_buttons = ["最小化", "最大化或还原", "关闭"].map(|name| {
+        // A native button keeps its accessible name and sends a standard click notification.
+        child(h, "BUTTON", name, BS_OWNERDRAW as u32 | WS_TABSTOP, 0)
+    });
+    for (i, button) in caption_buttons.into_iter().enumerate() {
+        SetWindowLongPtrW(button, GWLP_ID, (CAPTION_FIRST + i) as isize);
+    }
     let left_share = pref("pane-share").and_then(|s| s.parse::<i32>().ok()).unwrap_or(500).clamp(0, 1000);
     WORK.set(Some(Workspace {
-        right, address, chrome, pairs, bars: [middle, bottom],
+        right, address, chrome, pairs, caption_buttons, bars: [middle, bottom],
         favorites: Vec::new(), favorite_scroll: 0, favorite_max_scroll: 0, favorite_press: None, favorite_edit: None,
         shortcuts: Vec::new(), group: [0; 2], visible: Default::default(), drag: None, active_right: false, frames: Default::default(), splitters, hover_splitter: ptr::null_mut(), width_dip, left_share, rail_text, rail_icon, rail_rows: Vec::new(), rail_hot: None, rail_colors, drives: Vec::new(), visits: Vec::new(), resizing: None,
     }));
@@ -475,8 +491,8 @@ pub unsafe fn hydrate() {
 }
 
 pub unsafe fn layout(cw: i32, ch: i32) -> bool {
-    let Some((right, chrome, pairs, bars, splitters, width, share)) =
-        with(|w| (w.right, w.chrome, w.pairs, w.bars, w.splitters, w.width_dip, w.left_share)) else { return false };
+    let Some((right, chrome, pairs, caption_buttons, bars, splitters, width, share)) =
+        with(|w| (w.right, w.chrome, w.pairs, w.caption_buttons, w.bars, w.splitters, w.width_dip, w.left_share)) else { return false };
     let middle = ui::sc(width).min(cw / 3);
     let available = (cw - middle).max(0);
     let min = ui::sc(155).min(available / 2);
@@ -495,7 +511,7 @@ pub unsafe fn layout(cw: i32, ch: i32) -> bool {
     let split = (ch - foot - status).max(0);
     let list_top = ui::sc(ui::CHROME_H);
     let margin = ui::sc(5);
-    let top = ui::sc(35);
+    let top = ui::sc(ui::TITLE_H);
     let frame = |l, r| RECT { left: l, top, right: r, bottom: (split - margin).max(top) };
     let frames = [frame(margin, left), frame(x, cw - margin)];
     update(|w| w.frames = frames);
@@ -504,7 +520,12 @@ pub unsafe fn layout(cw: i32, ch: i32) -> bool {
     ui::layout_children_at(l.left + inset, l.top + inset,
         l.right - l.left - 2 * inset, l.bottom - l.top - 2 * inset, false);
     let move_to = |h, x, y, w: i32, ht: i32| { MoveWindow(h, x, y, w.max(0), ht.max(0), 1); };
-    move_to(pairs, margin, 0, cw - 2 * margin, top);
+    let button_width = ui::sc(44);
+    let buttons_left = cw - 3 * button_width;
+    move_to(pairs, margin, 0, buttons_left - margin - ui::sc(36), top);
+    for (i, button) in caption_buttons.into_iter().enumerate() {
+        move_to(button, buttons_left + i as i32 * button_width, 0, button_width, top);
+    }
     let r = frames[1];
     move_to(chrome, r.left + inset, r.top + inset, r.right - r.left - 2 * inset, list_top);
     ui::place_edit(chrome);
@@ -1259,7 +1280,42 @@ unsafe fn right_action(h: HWND, action: usize) {
     }
 }
 
+pub unsafe fn draw_caption_button(owner: HWND, lp: LPARAM) -> bool {
+    let item = &*(lp as *const DRAWITEMSTRUCT);
+    let i = (item.CtlID as usize).wrapping_sub(CAPTION_FIRST);
+    if i >= 3 { return false; }
+    let pal = ui::pal();
+    let selected = item.itemState & ODS_SELECTED as u32 != 0;
+    let bg = if selected && i == 2 { winrust_common::style::rgb(185, 24, 36) }
+        else if selected { pal.active } else { pal.bg };
+    let glyph = match i {
+        0 => "\u{E921}",
+        1 if IsZoomed(owner) != 0 => "\u{E923}",
+        1 => "\u{E922}",
+        _ => "\u{E8BB}",
+    };
+    ui::fill(item.hDC, item.rcItem, bg, 0);
+    let font = ui::font(10, 400, winrust_common::style::icon_face());
+    let old = SelectObject(item.hDC, font as _);
+    SetBkMode(item.hDC, TRANSPARENT as i32);
+    ui::text(item.hDC, glyph, item.rcItem, pal.text, DT_CENTER);
+    SelectObject(item.hDC, old);
+    DeleteObject(font as _);
+    true
+}
+
 pub unsafe fn command(h: HWND, id: usize) -> bool {
+    let system = match id.wrapping_sub(CAPTION_FIRST) {
+        0 => SC_MINIMIZE,
+        1 if IsZoomed(h) != 0 => SC_RESTORE,
+        1 => SC_MAXIMIZE,
+        2 => SC_CLOSE,
+        _ => 0,
+    };
+    if system != 0 {
+        PostMessageW(h, WM_SYSCOMMAND, system as usize, 0);
+        return true;
+    }
     match id {
         RIGHT_GO | RIGHT_UP | REFRESH => right_action(h, id),
         4160..=4161 => {
