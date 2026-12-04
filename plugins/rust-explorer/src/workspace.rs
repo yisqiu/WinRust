@@ -287,7 +287,6 @@ pub unsafe fn init(h: HWND) {
         let value = value.parse::<usize>().ok()?;
         (value > 0 && value < RAIL_COLORS.len()).then(|| (key.to_owned(), value))
     }).collect();
-    let visits = workspace_config::visits();
     let width_dip = pref("rail-width.txt").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(64).clamp(24, 240);
     let left_chrome = ST.with_borrow(|st| st.tab);
     let type_edits = [left_chrome, chrome].map(|bar| {
@@ -300,7 +299,7 @@ pub unsafe fn init(h: HWND) {
     WORK.set(Some(Workspace {
         right, address, chrome, bars: [middle, bottom],
         favorites: Vec::new(), favorite_scroll: 0, favorite_max_scroll: 0, favorite_press: None, favorite_edit: None,
-        shortcuts: read(), group: [0; 2], visible: Default::default(), drag: None, active_right: false, frames: Default::default(), splitters, hover_splitter: ptr::null_mut(), width_dip, rail_text, rail_icon, rail_rows: Vec::new(), rail_hot: None, rail_colors, drives: drive_paths(), visits, resizing: None,
+        shortcuts: Vec::new(), group: [0; 2], visible: Default::default(), drag: None, active_right: false, frames: Default::default(), splitters, hover_splitter: ptr::null_mut(), width_dip, rail_text, rail_icon, rail_rows: Vec::new(), rail_hot: None, rail_colors, drives: Vec::new(), visits: Vec::new(), resizing: None,
     }));
     in_pane(1, || {
         let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 64, 64);
@@ -315,6 +314,17 @@ pub unsafe fn init(h: HWND) {
     ui::style_list(right);
     for target in [right, middle, bottom] { let _ = sh::register_drop(target, h as isize); }
     style_rail();
+}
+
+pub unsafe fn hydrate() {
+    let shortcuts = read();
+    let drives = drive_paths();
+    let visits = workspace_config::visits();
+    update(|workspace| {
+        workspace.shortcuts = shortcuts;
+        workspace.drives = drives;
+        workspace.visits = visits;
+    });
     refresh_bars();
 }
 

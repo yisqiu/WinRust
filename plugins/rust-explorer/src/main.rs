@@ -305,6 +305,19 @@ fn start_pane(h: HWND, pane: usize, dir: PathBuf, pick: Option<String>) {
         }
     });
 }
+fn paint_first_frame(h: HWND) -> std::time::Duration {
+    use windows_sys::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW};
+    let started = std::time::Instant::now();
+    unsafe { RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW); }
+    started.elapsed()
+}
+
+fn start_initial_panes(h: HWND, left: PathBuf, right: PathBuf, pick: Option<String>) {
+    start_pane(h, 0, left, pick);
+    start_pane(h, 1, right, None);
+    unsafe { workspace::hydrate(); }
+}
+
 const WM_TAB: u32 = WM_APP + 10; // wp = Box<String>: "folder\0file to select" from another rust-explorer that gave way to this window
 const ACTIVATE_MAGIC: usize = 0x5258_5241;
 const RESIDENT_MAGIC: usize = 0x5258_5253;
@@ -2407,6 +2420,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let inst = GetModuleHandleW(ptr::null());
                 // desktop mode has no tab bar / address bar: the null handles are harmless to every SendMessage below
                 let (mut tab, mut edit) = (0 as HWND, 0 as HWND);
+                if RESIDENT.load(Relaxed) {
+                    let disable = 1u32;
+                    windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(h, 3, &disable as *const _ as _, size_of::<u32>() as u32);
+                }
                 if !desk() {
                     ui::dark_title(h);
                     // the chrome (tabs, toolbar, address pill) is one painted window; the address box is a real edit inside its pill
@@ -2551,7 +2568,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 1
             }
             WM_RESIDENT_OPEN => {
-                native_open::trace("resident received open message");
+                let started = std::time::Instant::now();
                 if wp == 0 {
                     ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
                     SetForegroundWindow(h);
@@ -2559,19 +2576,26 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
                 let request = Box::from_raw(wp as *mut String);
                 if let Some((dir, pick)) = parse_tab(request.strip_suffix('\0').unwrap_or(&request)) {
-                    SetWindowPos(h, ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW);
-                    native_open::trace(if IsWindowVisible(h) != 0 { "resident visible" } else { "resident still hidden" });
-                    SetForegroundWindow(h);
+                    let parsed = started.elapsed();
                     for pane in 0..2 {
                         in_pane(pane, || {
-                            if cur_dir() != dir {
+                            if ST.with_borrow(|pane| !pane.rows.is_empty() && pane.dir != dir) {
                                 let list = ST.with_borrow_mut(|st| { st.rows.clear(); st.list });
                                 put(list, LVM_SETITEMCOUNT, 0, 0);
                             }
                         });
                     }
-                    start_pane(h, 0, dir.clone(), pick);
-                    start_pane(h, 1, dir, None);
+                    let cleared = started.elapsed();
+                    SetWindowPos(h, ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_DEFERERASE | SWP_SHOWWINDOW);
+                    let visible = started.elapsed();
+                    let first_frame = paint_first_frame(h);
+                    let total = started.elapsed();
+                    SetForegroundWindow(h);
+                    native_open::trace(&format!(
+                        "first-frame {dir:?}: parse={parsed:?} clear={:?} show={:?} paint={first_frame:?} total={total:?}",
+                        cleared - parsed, visible - cleared
+                    ));
+                    start_initial_panes(h, dir.clone(), dir, pick);
                 }
                 0
             }
@@ -2863,14 +2887,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_APP => { reload(h); if let Some(dir) = workspace::right_dir() { workspace::open_right(h, dir, true); } 0 }
             WM_START_PANES => {
                 let (left, right, pick) = *Box::from_raw(wp as *mut StartPanes);
-                start_pane(h, 0, left, pick);
-                start_pane(h, 1, right, None);
+                let painted = paint_first_frame(h);
+                native_open::trace(&format!("initial-frame {left:?}: paint={painted:?}"));
+                start_initial_panes(h, left, right, pick);
                 0
             }
             WM_START_ROWS => {
                 let (pane, generation, dir, rows, pick) = *Box::from_raw(wp as *mut StartRows);
                 if start_generation(pane, false) == generation {
                     if let Some(rows) = rows {
+                        if env::var_os("RX_NATIVE_OPEN_TRACE").is_some() {
+                            native_open::trace(&format!("initial-list {dir:?}: pane={pane} rows={}", rows.len()));
+                        }
                         in_pane(pane, || {
                             apply_rows(h, dir, rows);
                             if let Some(name) = pick { select_row(&name); }
