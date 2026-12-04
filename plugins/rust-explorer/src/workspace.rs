@@ -302,7 +302,7 @@ pub unsafe fn init(h: HWND) {
         shortcuts: Vec::new(), group: [0; 2], visible: Default::default(), drag: None, active_right: false, frames: Default::default(), splitters, hover_splitter: ptr::null_mut(), width_dip, rail_text, rail_icon, rail_rows: Vec::new(), rail_hot: None, rail_colors, drives: Vec::new(), visits: Vec::new(), resizing: None,
     }));
     in_pane(1, || {
-        let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 64, 64);
+        let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 0, 16);
         put(right, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
         put(right, LVM_SETICONSPACING, 0, ((THUMB as isize + 34) << 16) | (THUMB as isize + 24));
         if single_click() { put(right, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_ONECLICKACTIVATE as usize, LVS_EX_ONECLICKACTIVATE as isize); }

@@ -128,6 +128,16 @@ unsafe extern "system" fn dispatcher(window: HWND, message: u32, wp: usize, lp: 
 
 pub unsafe fn run(instance: HINSTANCE) {
     unsafe {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
+            System::Threading::CreateMutexW,
+        };
+        let mutex = CreateMutexW(ptr::null(), 0, w(r"Local\WinRust.Explorer.Resident").as_ptr());
+        if mutex.is_null() { return; }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(mutex);
+            return;
+        }
         let class = w(CLASS);
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(dispatcher), hInstance: instance, lpszClassName: class.as_ptr(),
@@ -135,9 +145,12 @@ pub unsafe fn run(instance: HINSTANCE) {
         });
         let window = CreateWindowExW(0, class.as_ptr(), ptr::null(), 0, 0, 0, 0, 0,
             HWND_MESSAGE, ptr::null_mut(), instance, ptr::null());
-        if window.is_null() { return; }
-        ensure_spare();
-        native_open::start();
-        browser_message_loop();
+        if !window.is_null() {
+            ensure_spare();
+            native_open::start();
+            browser_message_loop();
+            DestroyWindow(window);
+        }
+        CloseHandle(mutex);
     }
 }

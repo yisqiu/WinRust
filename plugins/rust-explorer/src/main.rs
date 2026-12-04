@@ -322,6 +322,7 @@ const WM_TAB: u32 = WM_APP + 10; // wp = Box<String>: "folder\0file to select" f
 const ACTIVATE_MAGIC: usize = 0x5258_5241;
 const RESIDENT_MAGIC: usize = 0x5258_5253;
 const WM_RESIDENT_OPEN: u32 = WM_APP + 64;
+thread_local! { static RESTART_RESIDENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 const RESIDENT_PROPERTY: &str = "WinRust.Explorer.Resident.v2";
 static RESIDENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2454,7 +2455,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     SetTimer(h, 7, 2000, None); // live wallpaper on / off (desk::check_live)
                 } else {
                     put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_INFOTIP as usize, LVS_EX_INFOTIP as isize);
-                    let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 64, 64);
+                    let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 0, 16);
                     put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
                     put(list, LVM_SETICONSPACING, 0, ((THUMB as isize + 34) << 16) | (THUMB as isize + 24));
                     ST.with_borrow_mut(|st| st.himl = himl as isize);
@@ -2890,6 +2891,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let painted = paint_first_frame(h);
                 native_open::trace(&format!("initial-frame {left:?}: paint={painted:?}"));
                 start_initial_panes(h, left, right, pick);
+                if RESTART_RESIDENT.replace(false) && resident_window().is_null() {
+                    if let Ok(exe) = env::current_exe() {
+                        let _ = std::process::Command::new(exe).arg("--resident").spawn();
+                    }
+                }
                 0
             }
             WM_START_ROWS => {
@@ -3009,7 +3015,10 @@ fn main() {
     let activate = first.as_deref() == Some(std::ffi::OsStr::new("--activate"));
     let fast_path = first.as_deref().map(Path::new).filter(|p| p.is_absolute());
     let shell_request = shell_args.next().is_none() && (activate || fast_path.is_some());
-    if shell_request && wake_resident_path(fast_path.unwrap_or_else(|| Path::new("")), activate) { return; }
+    if shell_request {
+        if wake_resident_path(fast_path.unwrap_or_else(|| Path::new("")), activate) { return; }
+        RESTART_RESIDENT.set(true);
+    }
 
     let bin = bin_wanted();
     if let Some(t) = namespace_target().filter(|t| !bin && !is_pc(Path::new(t))) {
