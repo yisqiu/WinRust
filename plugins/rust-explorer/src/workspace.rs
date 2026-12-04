@@ -29,8 +29,10 @@ enum RailRow {
     Place(Shortcut),
     Shortcut(u64),
     Parent,
-    History,
+    History(String),
 }
+
+enum RenameTarget { Shortcut(u64), Rail(String) }
 
 struct Workspace {
     right: HWND,
@@ -42,7 +44,7 @@ struct Workspace {
     favorite_scroll: i32,
     favorite_max_scroll: i32,
     favorite_press: Option<(usize, POINT)>,
-    favorite_edit: Option<(HWND, u64)>,
+    favorite_edit: Option<(HWND, RenameTarget)>,
     shortcuts: Vec<Shortcut>,
     group: [u64; 2],
     visible: [Vec<u64>; 2],
@@ -223,6 +225,10 @@ unsafe extern "system" fn splitter(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             0
         }
         WM_SETCURSOR => { SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEWE)); 1 }
+        WM_LBUTTONDBLCLK => {
+            reset_split(owner);
+            0
+        }
         WM_LBUTTONDOWN => {
             let mut p: POINT = std::mem::zeroed();
             if GetCursorPos(&mut p) != 0 {
@@ -275,6 +281,25 @@ unsafe extern "system" fn splitter(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         WM_CAPTURECHANGED => { update(|w| w.resizing = None); InvalidateRect(h, ptr::null(), 0); 0 }
         _ => DefWindowProcW(h, msg, wp, lp),
     }
+}
+
+unsafe fn reset_split(h: HWND) {
+    if update(|w| w.left_share = 500).is_some() {
+        save_pref(h, "pane-share", "500");
+        relayout(h);
+    }
+}
+
+pub unsafe fn double_click_frame(h: HWND, lp: LPARAM) -> bool {
+    let x = (lp & 0xffff) as i16 as i32;
+    let y = ((lp >> 16) & 0xffff) as i16 as i32;
+    let edge = ui::sc(4);
+    let on_frame = with(|w| w.frames.iter().any(|r| {
+        x >= r.left - 1 && x <= r.right && y >= r.top - 1 && y <= r.bottom &&
+            (x - r.left < edge || r.right - x <= edge || y - r.top < edge || r.bottom - y <= edge)
+    })) == Some(true);
+    if on_frame { reset_split(h); }
+    on_frame
 }
 
 pub unsafe fn relayout(h: HWND) {
@@ -373,7 +398,7 @@ pub unsafe fn init(h: HWND) {
     let chrome = child(h, "RxChrome", "", WS_CLIPCHILDREN, 0);
     let address = child(chrome, "EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL as u32, 0);
     let name = w("RxSplit");
-    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(splitter), hInstance: GetModuleHandleW(ptr::null()),
+    RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(splitter), hInstance: GetModuleHandleW(ptr::null()),
         lpszClassName: name.as_ptr(), hCursor: LoadCursorW(ptr::null_mut(), IDC_SIZEWE), ..std::mem::zeroed() });
     let splitters = [child(h, "RxSplit", "", 0, 0), child(h, "RxSplit", "", 0, 0)];
     let rail_text = pref("rail-text.txt").and_then(|s| s.trim().parse::<usize>().ok()).filter(|v| *v < 3).unwrap_or(0);
@@ -513,7 +538,7 @@ fn rail_color_key(row: usize) -> Option<String> {
     with(|w| match w.rail_rows.get(row)? {
         RailRow::Shortcut(id) => Some(format!("shortcut:{id}")),
         RailRow::Place(s) => Some(format!("path:{}", s.path.as_ref()?.to_string_lossy().to_lowercase())),
-        RailRow::History => Some("history".into()),
+        RailRow::History(_) => Some("history".into()),
         RailRow::Parent => Some("parent".into()),
     }).flatten()
 }
@@ -618,11 +643,11 @@ unsafe fn chip(dc: HDC, mut rect: RECT, entry: Option<&Shortcut>, mode: usize, i
 unsafe fn draw_shortcut(data: &NMLVCUSTOMDRAW) -> LRESULT {
     let row = data.nmcd.dwItemSpec;
     let model = with(|w| w.rail_rows.get(row).cloned()).flatten();
-    let history = matches!(model, Some(RailRow::History));
+    let history = matches!(model, Some(RailRow::History(_)));
     let entry = match &model {
         Some(RailRow::Place(p)) => Some(p.clone()),
-        Some(RailRow::History) => Some(Shortcut {
-            id: 0, parent: 0, shelf: 0, label: "访问历史".into(), path: None, folder_icon: false,
+        Some(RailRow::History(name)) => Some(Shortcut {
+            id: 0, parent: 0, shelf: 0, label: name.clone(), path: None, folder_icon: false,
         }),
         _ => shortcut(0, row),
     };
@@ -769,8 +794,19 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
 }
 
+fn rename_target(shelf: usize, row: usize) -> Option<(RenameTarget, String)> {
+    if let Some(s) = shortcut(shelf, row) { return Some((RenameTarget::Shortcut(s.id), s.label)); }
+    if shelf != 0 { return None; }
+    let name = with(|w| match w.rail_rows.get(row)? {
+        RailRow::Place(s) => Some(s.label.clone()),
+        RailRow::History(name) => Some(name.clone()),
+        _ => None,
+    }).flatten()?;
+    Some((RenameTarget::Rail(format!("rail-label:{}", rail_color_key(row)?)), name))
+}
+
 unsafe fn start_shortcut_rename(owner: HWND, shelf: usize, row: usize) {
-    let Some(s) = shortcut(shelf, row) else { return };
+    let Some((target, name)) = rename_target(shelf, row) else { return };
     let Some((bar, favorite, scroll)) = with(|w| (w.bars[shelf], w.favorites.get(row).copied(), w.favorite_scroll)) else { return };
     let rect = if shelf == 1 {
         let Some(mut rect) = favorite else { return };
@@ -786,22 +822,27 @@ unsafe fn start_shortcut_rename(owner: HWND, shelf: usize, row: usize) {
     windows_sys::Win32::Graphics::Gdi::ClientToScreen(bar, &mut anchor);
     windows_sys::Win32::Graphics::Gdi::ScreenToClient(owner, &mut anchor);
     end_favorite_rename(owner, false);
-    let edit = child(owner, "EDIT", &s.label, WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32, 0);
+    let edit = child(owner, "EDIT", &name, WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32, 0);
     let width = (rect.right - rect.left).max(ui::sc(210));
     SetWindowPos(edit, HWND_TOP, anchor.x, anchor.y, width, ui::sc(28), 0);
-    update(|w| w.favorite_edit = Some((edit, s.id)));
+    update(|w| w.favorite_edit = Some((edit, target)));
     SetFocus(edit);
     put(edit, EM_SETSEL, 0, -1);
 }
 unsafe fn end_favorite_rename(owner: HWND, commit: bool) {
-    let Some(Some((edit, id))) = update(|w| w.favorite_edit.take()) else { return };
+    let Some(Some((edit, target))) = update(|w| w.favorite_edit.take()) else { return };
     if commit {
         let mut buf = vec![0; GetWindowTextLengthW(edit) as usize + 1];
         let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
         let name = field(&String::from_utf16_lossy(&buf[..n.max(0) as usize])).trim().to_owned();
         if !name.is_empty() {
-            update(|w| if let Some(s) = w.shortcuts.iter_mut().find(|s| s.id == id) { s.label = name; });
-            save(owner);
+            match target {
+                RenameTarget::Shortcut(id) => {
+                    update(|w| if let Some(s) = w.shortcuts.iter_mut().find(|s| s.id == id) { s.label = name; });
+                    save(owner);
+                }
+                RenameTarget::Rail(key) => { save_pref(owner, &key, &name); }
+            }
         }
     }
     DestroyWindow(edit);
@@ -947,12 +988,14 @@ pub unsafe fn open_right(h: HWND, dir: PathBuf, _quiet: bool) {
 }
 
 fn rail_place(path: PathBuf, name: String) -> RailRow {
-    RailRow::Place(Shortcut { id: 0, parent: 0, shelf: 0, label: name, path: Some(path), folder_icon: true })
+    let key = format!("rail-label:path:{}", path.to_string_lossy().to_lowercase());
+    let label = pref(&key).unwrap_or(name);
+    RailRow::Place(Shortcut { id: 0, parent: 0, shelf: 0, label, path: Some(path), folder_icon: true })
 }
 
 unsafe fn refresh_rail() {
     let Some((list, items)) = with(|w| {
-        let mut items = vec![rail_place(PathBuf::from(THIS_PC), "此电脑".into()), RailRow::History];
+        let mut items = vec![rail_place(PathBuf::from(THIS_PC), "此电脑".into()), RailRow::History(pref("rail-label:history").unwrap_or_else(|| "访问历史".into()))];
         items.extend(w.drives.iter().map(|p| rail_place(p.clone(), p.to_string_lossy().trim_end_matches('\\').to_owned())));
         if w.group[0] != 0 { items.push(RailRow::Parent); }
         items.extend(w.visible[0].iter().copied().filter(|id| *id != 0).map(RailRow::Shortcut));
@@ -970,7 +1013,7 @@ unsafe fn refresh_rail() {
             RailRow::Place(s) => s.label.clone(),
             RailRow::Shortcut(id) => with(|w| w.shortcuts.iter().find(|s| s.id == *id).map(|s| s.label.clone())).flatten().unwrap_or_default(),
             RailRow::Parent => "↑ 上一级".into(),
-            RailRow::History => "访问历史".into(),
+            RailRow::History(name) => name.clone(),
         };
         item(list, i, &title, None);
     }
@@ -1084,7 +1127,7 @@ pub unsafe fn open_history_path(h: HWND, path: PathBuf) {
 }
 
 unsafe fn open_shortcut(h: HWND, shelf: usize, row: usize, right: bool) {
-    if shelf == 0 && with(|w| matches!(w.rail_rows.get(row), Some(RailRow::History))).unwrap_or(false) {
+    if shelf == 0 && with(|w| matches!(w.rail_rows.get(row), Some(RailRow::History(_)))).unwrap_or(false) {
         if let Some((rail, paths)) = with(|w| (w.bars[0], w.visits.iter().map(|v| v.path.clone()).collect())) {
             rail_history::show(h, rail, row, paths);
         }
@@ -1134,8 +1177,10 @@ unsafe fn menu_at(h: HWND, shelf: usize, row: Option<usize>, pt: POINT) {
         AppendMenuW(m, MF_SEPARATOR, 0, ptr::null());
         add(OPEN_LEFT, "在左栏打开");
         add(OPEN_RIGHT, "在右栏打开");
-        add(RENAME, "重命名");
         add(REMOVE, "删除快捷项");
+    }
+    if row.is_some_and(|row| rename_target(shelf, row).is_some()) {
+        add(RENAME, "重命名");
     }
     if shelf == 0 {
         AppendMenuW(m, MF_SEPARATOR, 0, ptr::null());
@@ -1242,15 +1287,18 @@ pub unsafe fn notify(h: HWND, hdr: &NMHDR, lp: LPARAM) -> Option<LRESULT> {
             let hit = &*(lp as *const NMITEMACTIVATE);
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
-            menu_at(h, shelf.unwrap(), usize::try_from(hit.iItem).ok(), pt);
+            let shelf = shelf.unwrap();
+            let row = hit_shelf(list, shelf, pt).0.or_else(|| usize::try_from(hit.iItem).ok());
+            menu_at(h, shelf, row, pt);
+            return Some(1);
         }
         LVN_GETINFOTIPW if shelf == Some(0) => {
             let tip = &*(lp as *const NMLVGETINFOTIPW);
             let row = tip.iItem as usize;
             let item = shortcut(0, row).or_else(|| with(|w| match w.rail_rows.get(row) {
                 Some(RailRow::Place(s)) => Some(s.clone()),
-                Some(RailRow::History) => Some(Shortcut {
-                    id: 0, parent: 0, shelf: 0, label: "访问历史".into(), path: None, folder_icon: false,
+                Some(RailRow::History(name)) => Some(Shortcut {
+                    id: 0, parent: 0, shelf: 0, label: name.clone(), path: None, folder_icon: false,
                 }),
                 _ => None,
             }).flatten());
@@ -1314,7 +1362,7 @@ unsafe fn hit_shelf(target: HWND, shelf: usize, screen: POINT) -> (Option<usize>
     }
     let mut hit: LVHITTESTINFO = std::mem::zeroed();
     hit.pt = pt;
-    let row = put(target, LVM_HITTEST, 0, &mut hit as *mut _ as isize);
+    let row = put(target, LVM_SUBITEMHITTEST, 0, &mut hit as *mut _ as isize);
     let mut rect = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
     let after = row >= 0 && put(target, LVM_GETITEMRECT, row as usize, &mut rect as *mut _ as isize) != 0
         && pt.y > (rect.top + rect.bottom) / 2;
@@ -1397,7 +1445,7 @@ pub unsafe fn key(h: HWND, control: HWND, key: usize) -> bool {
         }
         return true;
     }
-    if with(|w| w.favorite_edit.is_some_and(|(edit, _)| edit == control)).unwrap_or(false) && matches!(key, 13 | 27) {
+    if with(|w| w.favorite_edit.as_ref().is_some_and(|(edit, _)| *edit == control)).unwrap_or(false) && matches!(key, 13 | 27) {
         end_favorite_rename(h, key == 13);
         return true;
     }
