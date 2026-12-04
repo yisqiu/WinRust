@@ -248,8 +248,58 @@ fn watch_desktop(hw: isize) {
 }
 const WM_DRIVE_CAPACITY: u32 = WM_APP + 61;
 const WM_DIRSIZE: u32 = WM_APP + 7; // folder-size worker -> UI: wp = Box<(era, folder name, bytes)> (#147)
-const WM_SELECT: u32 = WM_APP + 8; // wp = Box<String>: the row to select once the window is up (started with /select)
+const WM_START_PANES: u32 = WM_APP + 62;
+const WM_START_ROWS: u32 = WM_APP + 63;
+
+type StartPanes = (PathBuf, PathBuf, Option<String>);
+type StartRows = (usize, u64, PathBuf, Option<Vec<Row>>, Option<String>);
+
+thread_local! {
+    static START_GENERATION: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+fn start_generation(pane: usize, advance: bool) -> u64 {
+    START_GENERATION.with(|state| {
+        let mut generations = state.get();
+        if advance {
+            generations[pane] = generations[pane].wrapping_add(1);
+            state.set(generations);
+        }
+        generations[pane]
+    })
+}
+
+fn start_pane(h: HWND, pane: usize, dir: PathBuf, pick: Option<String>) {
+    let sort = in_pane(pane, sort_order);
+    let grouped = in_pane(pane, group_on);
+    let generation = start_generation(pane, true);
+    let window = h as usize;
+    std::thread::spawn(move || {
+        let dir = if is_pc(&dir) { PathBuf::from(THIS_PC) } else { dir };
+        // Portable-device enumeration uses COM on the calling thread.
+        let ole = unsafe { windows::Win32::System::Ole::OleInitialize(None) }.is_ok();
+        let mut rows = rows_of_with(&dir, sort, grouped);
+        let mut dir = dir;
+        if pane == 1 && rows.is_none() {
+            if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
+                rows = rows_of_with(&home, sort, grouped);
+                dir = home;
+            }
+        }
+        if ole { unsafe { windows::Win32::System::Ole::OleUninitialize() }; }
+        let result = Box::into_raw(Box::new((pane, generation, dir, rows, pick))) as usize;
+        if unsafe { PostMessageW(window as HWND, WM_START_ROWS, result, 0) } == 0 {
+            unsafe { drop(Box::from_raw(result as *mut StartRows)); }
+        }
+    });
+}
 const WM_TAB: u32 = WM_APP + 10; // wp = Box<String>: "folder\0file to select" from another rust-explorer that gave way to this window
+const ACTIVATE_MAGIC: usize = 0x5258_5241;
+const RESIDENT_MAGIC: usize = 0x5258_5253;
+const WM_RESIDENT_OPEN: u32 = WM_APP + 64;
+const RESIDENT_PROPERTY: &str = "WinRust.Explorer.Resident.v2";
+static RESIDENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 const TAB_MAGIC: usize = 0x5258_5441; // WM_COPYDATA's dwData for it
 const WM_JOB: u32 = WM_APP + 5; // jobs.rs worker finished: wp = Box<Option<String>> (the error, if any)
 
@@ -259,10 +309,14 @@ fn row(name: String, m: Option<&fs::Metadata>) -> Row {
 
 /// Keep folders together before files, then compare within each group.
 fn sort_rows(rows: &mut [Row], col: usize, asc: bool) {
+    sort_rows_with(rows, col, asc, group_on());
+}
+
+fn sort_rows_with(rows: &mut [Row], col: usize, asc: bool, grouped: bool) {
     let mixed = col != 1 && !desk() && mixed_marker().exists();
     sort_rows_by(rows, col, asc, mixed);
     // Keep date groups contiguous without putting a newer file ahead of an older folder.
-    if group_on() {
+    if grouped {
         bucket_refresh();
         rows.sort_by_cached_key(|r| (col == 1 && !r.dir, bucket(r.time)));
     }
@@ -803,7 +857,7 @@ fn start_target() -> (PathBuf, Option<String>) {
         if p.is_empty() { p = a.next().unwrap_or_default(); }
     }
     let p = PathBuf::from(p.trim_matches('"'));
-    if p.as_os_str().is_empty() { return (PathBuf::from("C:\\"), None); }
+    if p.as_os_str().is_empty() || matches!(p.to_str(), Some("--resident" | "--activate")) { return (PathBuf::from("C:\\"), None); }
     match (p.is_file(), p.parent()) {
         (true, Some(d)) => (d.to_path_buf(), p.file_name().map(|n| n.to_string_lossy().into_owned())),
         _ => (p, None),
@@ -830,6 +884,38 @@ fn give_to_open_window() -> bool {
         let c = COPYDATASTRUCT { dwData: TAB_MAGIC, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _ };
         let mut r = 0usize;
         SendMessageTimeoutW(open, WM_COPYDATA, 0, &c as *const _ as isize, SMTO_ABORTIFHUNG, 3000, &mut r) != 0 && r == 1
+    }
+}
+
+// The resident keeps one initialized window ready. Visible windows retain the normal
+// single-window preference and new windows can still be opened independently.
+fn resident_window() -> HWND {
+    unsafe {
+        let mut after = ptr::null_mut();
+        loop {
+            after = FindWindowExW(ptr::null_mut(), after, w("RustExplorer").as_ptr(), ptr::null());
+            if after.is_null() || !GetPropW(after, w(RESIDENT_PROPERTY).as_ptr()).is_null() { return after; }
+        }
+    }
+}
+
+fn wake_resident() -> bool {
+    unsafe {
+        let h = resident_window();
+        let activate = env::args().nth(1).as_deref() == Some("--activate");
+        if h.is_null() || (!activate && IsWindowVisible(h) != 0) { return false; }
+        let (dir, pick) = start_target();
+        let dir = std::path::absolute(&dir).unwrap_or(dir);
+        let text = w(&format!("{}\0{}", dir.display(), pick.unwrap_or_default()));
+        let request = windows_sys::Win32::System::DataExchange::COPYDATASTRUCT {
+            dwData: if activate { ACTIVATE_MAGIC } else { RESIDENT_MAGIC }, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _,
+        };
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, &mut pid);
+        AllowSetForegroundWindow(pid);
+        let mut accepted = 0;
+        SendMessageTimeoutW(h, WM_COPYDATA, 0, &request as *const _ as isize,
+            SMTO_ABORTIFHUNG, 500, &mut accepted) != 0 && accepted == 1
     }
 }
 
@@ -959,17 +1045,21 @@ fn label(dir: &PathBuf) -> String {
 /// Rows of `dir`, folders first. Desktop mode merges the public desktop (absolute names) and hides hidden files.
 /// None = `dir` itself is unreadable.
 fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
+    rows_of_with(dir, sort_order(), group_on())
+}
+
+fn rows_of_with(dir: &PathBuf, (col, asc): (usize, bool), grouped: bool) -> Option<Vec<Row>> {
     if is_pc(dir) { return Some(drive_rows()); }
     if sh::is_portable(dir) {
         let mut rows: Vec<Row> = sh::portable_rows(dir)?.into_iter().map(|(name, folder)| Row { name, dir: folder, size: 0, time: 0, icon: -1, thumb: -2, hdr: false }).collect();
-        sort_rows(&mut rows, sort_order().0, sort_order().1);
+        sort_rows_with(&mut rows, col, asc, grouped);
         return Some(rows);
     }
     if !desk() {
         if let Some((arc, inner)) = zipx::split_zip(dir) { // inside a .zip: its entries are the rows
             let mut rows: Vec<Row> = zipx::list_dir(&arc, &inner).ok()?.into_iter().map(|i| Row { name: i.name, dir: i.dir, size: i.size, time: zipx::dos_to_filetime(i.time), icon: -1, thumb: -2, hdr: false }).collect();
-            sort_rows(&mut rows, sort_order().0, sort_order().1);
-            if group_on() { add_headers(&mut rows); }
+            sort_rows_with(&mut rows, col, asc, grouped);
+            if grouped { add_headers(&mut rows); }
             return Some(rows);
         }
     }
@@ -986,8 +1076,8 @@ fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
             rows.push(row(name, m.as_ref()));
         }
     }
-    sort_rows(&mut rows, sort_order().0, sort_order().1);
-    if group_on() { add_headers(&mut rows); }
+    sort_rows_with(&mut rows, col, asc, grouped);
+    if grouped { add_headers(&mut rows); }
     Some(rows)
 }
 
@@ -995,7 +1085,12 @@ fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
 /// Never call with ST borrowed: the list sends GETDISPINFO back into the window proc.
 fn load(h: HWND, dir: PathBuf) {
     let dir = if is_pc(&dir) { PathBuf::from(THIS_PC) } else { dir };
-    let Some(mut rows) = rows_of(&dir) else { return };
+    let Some(rows) = rows_of(&dir) else { return };
+    start_generation(PANE.get(), true);
+    apply_rows(h, dir, rows);
+}
+
+fn apply_rows(h: HWND, dir: PathBuf, mut rows: Vec<Row>) {
     if !desk() {
         workspace::discard_type_filter(PANE.get());
         folder_sizes::new_listing(PANE.get());
@@ -1043,6 +1138,7 @@ fn ask(d: char, q: &str) -> Option<String> {
 /// onto the current dir still yields the right file. Blocks the UI for the duration of the query (fast).
 /// Never call with ST borrowed.
 fn search(h: HWND, q: &str) {
+    start_generation(PANE.get(), true);
     let mut rows = vec![];
     let mut more = String::new();
     let mut indexed = false; // some drive had a rust-search service
@@ -2309,18 +2405,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 // and walks up from there to the desktop window: it must accept the drop too
                 if desk() { let _ = sh::register_drop(h as _, h as isize); }
                 let (start, pick) = if desk() { (sh::desktop_dirs().into_iter().next().unwrap_or_default(), None) } else { start_target() };
-                load(h, start);
-                if !desk() {
-                    let dir = cur_dir();
+                if desk() {
+                    load(h, start);
+                } else {
                     let mut args = env::args_os().skip(1);
                     let right = args.find(|a| a == "--right").and_then(|_| args.next()).map(PathBuf::from)
-                        .filter(|p| is_pc(p) || p.is_dir());
-                    workspace::init(h, right.unwrap_or_else(|| if is_pc(&dir) || dir.is_dir() { dir }
-                        else { env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or(dir) }));
+                        .unwrap_or_else(|| start.clone());
+                    workspace::init(h);
+                    let request = Box::into_raw(Box::new((start, right, pick)));
+                    if PostMessageW(h, WM_START_PANES, request as usize, 0) == 0 {
+                        drop(Box::from_raw(request));
+                    }
                     SendMessageW(h, WM_CHANGEUISTATE, UIS_SET as usize | ((UISF_HIDEFOCUS as usize) << 16), 0);
                 }
-                // the list is still 0x0 here, so scrolling to the row now is lost: select it once the window is shown and sized
-                if let Some(name) = pick { PostMessageW(h, WM_SELECT, Box::into_raw(Box::new(name)) as usize, 0); }
                 if desk() {
                     use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos};
                     let mut dirs: Vec<PathBuf> = [&FOLDERID_Desktop, &FOLDERID_Downloads, &FOLDERID_Documents, &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos].iter().filter_map(|id| sh::known_dir(id)).collect();
@@ -2378,11 +2475,52 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_PAINT if !desk() => { ui::paint_status(h); 0 }
             WM_COPYDATA if !desk() => {
                 let c = &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
-                if c.dwData != TAB_MAGIC || c.lpData.is_null() { return 0; }
+                let request = match c.dwData {
+                    TAB_MAGIC => WM_TAB,
+                    ACTIVATE_MAGIC if RESIDENT.load(Relaxed) => {
+                        return (PostMessageW(h, WM_RESIDENT_OPEN, 0, 0) != 0) as isize;
+                    }
+                    RESIDENT_MAGIC if RESIDENT.load(Relaxed) && IsWindowVisible(h) == 0 => WM_RESIDENT_OPEN,
+                    _ => return 0,
+                };
+                if c.lpData.is_null() || c.cbData > 256 * 1024 { return 0; }
                 let s: Vec<u16> = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize).chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
                 // later: a slow folder must not hold up the sender
-                PostMessageW(h, WM_TAB, Box::into_raw(Box::new(String::from_utf16_lossy(&s))) as usize, 0);
+                let payload = Box::into_raw(Box::new(String::from_utf16_lossy(&s)));
+                if PostMessageW(h, request, payload as usize, 0) == 0 {
+                    drop(Box::from_raw(payload));
+                    return 0;
+                }
                 1
+            }
+            WM_RESIDENT_OPEN => {
+                if wp == 0 {
+                    ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
+                    SetForegroundWindow(h);
+                    return 0;
+                }
+                let request = Box::from_raw(wp as *mut String);
+                if let Some((dir, pick)) = parse_tab(request.strip_suffix('\0').unwrap_or(&request)) {
+                    for pane in 0..2 {
+                        in_pane(pane, || {
+                            if cur_dir() != dir {
+                                let list = ST.with_borrow_mut(|st| { st.rows.clear(); st.list });
+                                put(list, LVM_SETITEMCOUNT, 0, 0);
+                            }
+                        });
+                    }
+                    ShowWindow(h, SW_SHOWNORMAL);
+                    SetForegroundWindow(h);
+                    start_pane(h, 0, dir.clone(), pick);
+                    start_pane(h, 1, dir, None);
+                }
+                0
+            }
+            WM_CLOSE if RESIDENT.load(Relaxed) && wp != RESIDENT_MAGIC => {
+                workspace_config::flush_history();
+                save_place(h);
+                ShowWindow(h, SW_HIDE);
+                0
             }
             WM_TAB => {
                 let s = Box::from_raw(wp as *mut String);
@@ -2662,7 +2800,25 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_SETFOCUS => { SetFocus(ST.with_borrow(|st| st.list)); 0 }
             WM_APP => { reload(h); if let Some(dir) = workspace::right_dir() { workspace::open_right(h, dir, true); } 0 }
-            WM_SELECT => { select_row(&Box::from_raw(wp as *mut String)); 0 }
+            WM_START_PANES => {
+                let (left, right, pick) = *Box::from_raw(wp as *mut StartPanes);
+                start_pane(h, 0, left, pick);
+                start_pane(h, 1, right, None);
+                0
+            }
+            WM_START_ROWS => {
+                let (pane, generation, dir, rows, pick) = *Box::from_raw(wp as *mut StartRows);
+                if start_generation(pane, false) == generation {
+                    if let Some(rows) = rows {
+                        in_pane(pane, || {
+                            apply_rows(h, dir, rows);
+                            if let Some(name) = pick { select_row(&name); }
+                        });
+                        if pane == 1 { workspace::redraw_chrome(); }
+                    }
+                }
+                0
+            }
             shellwin::WM_SHELL_SELECT => { shell_select(h as isize, *Box::from_raw(lp as *mut PathBuf)); 0 }
             WM_JOB => {
                 let err = *Box::from_raw(wp as *mut Option<String>);
@@ -2779,8 +2935,20 @@ fn main() {
         }
         return;
     }
+    let first_arg = env::args().nth(1);
+    if first_arg.as_deref() == Some("--stop-resident") {
+        let h = resident_window();
+        if !h.is_null() { unsafe { PostMessageW(h, WM_CLOSE, RESIDENT_MAGIC, 0) }; }
+        return;
+    }
+    let resident = first_arg.as_deref() == Some("--resident");
+    if resident {
+        if !resident_window().is_null() { return; }
+        RESIDENT.store(true, Relaxed);
+    } else if !bin && env::args().nth(1).as_deref() != Some("--desktop")
+        && !env::args().any(|arg| arg == "--right") && wake_resident() { return; }
     workspace_config::migrate();
-    if !bin && env::args().nth(1).as_deref() != Some("--desktop") && !env::args().any(|arg| arg == "--right") && single_marker().exists() && give_to_open_window() { return; }
+    if !resident && !bin && env::args().nth(1).as_deref() != Some("--desktop") && !env::args().any(|arg| arg == "--right") && single_marker().exists() && give_to_open_window() { return; }
     sh::init();
     unsafe {
         SetProcessDPIAware(); // sharp text at any scaling; every size below goes through ui::sc
@@ -2816,7 +2984,9 @@ fn main() {
             set_sort(c, a);
             // where it was last closed, maximized again if it was (#71); a first start gets the default size
             let win = CreateWindowExW(0, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1000), ui::sc(660), 0 as _, 0 as _, inst, ptr::null());
-            match saved_place() {
+            if resident {
+                SetPropW(win, w(RESIDENT_PROPERTY).as_ptr(), 1 as _);
+            } else { match saved_place() {
                 // the same API that saved it: rcNormalPosition is in work-area coordinates, which CreateWindow does not use
                 Some((max, r)) => {
                     let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
@@ -2826,7 +2996,7 @@ fn main() {
                     SetWindowPlacement(win, &wp);
                 }
                 None => { ShowWindow(win, SW_SHOWNORMAL); }
-            }
+            } }
         }
         let mut msg = std::mem::zeroed();
         while GetMessageW(&mut msg, 0 as _, 0, 0) > 0 {

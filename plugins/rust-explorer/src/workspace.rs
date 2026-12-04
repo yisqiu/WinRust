@@ -253,7 +253,7 @@ unsafe fn child(parent: HWND, class: &str, label: &str, style: u32, id: usize) -
     h
 }
 
-pub unsafe fn init(h: HWND, dir: PathBuf) {
+pub unsafe fn init(h: HWND) {
     let right = child(h, "SysListView32", "", WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHAREIMAGELISTS | LVS_EDITLABELS, 0);
     put(right, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP) as isize);
     col(right, 0, "名称", ui::sc(270), false);
@@ -315,7 +315,6 @@ pub unsafe fn init(h: HWND, dir: PathBuf) {
     ui::style_list(right);
     for target in [right, middle, bottom] { let _ = sh::register_drop(target, h as isize); }
     style_rail();
-    open_right(h, dir, true);
     refresh_bars();
 }
 
