@@ -25,6 +25,7 @@ mod hist;
 mod fly;
 mod quick;
 mod tray;
+mod ime_state;
 mod status;
 mod run;
 mod shot;
@@ -3943,6 +3944,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--ime-state") {
+        ime_state::print_state();
+        return;
+    }
     unsafe {
         if std::env::args().any(|a| a == "--restore") {
             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));
@@ -4060,6 +4065,7 @@ fn main() {
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
         BAR.store(hwnd as isize, Relaxed);
         hist::init(hwnd);
+        thread::spawn(ime_state::run_publisher);
         bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)
         SetTimer(hwnd, 3, 250, None); // fullscreen watch
         windows_sys::Win32::UI::Accessibility::SetWinEventHook(0x000A, 0x000B, null_mut(), Some(snap_proc), 0, 0, 0); // EVENT_SYSTEM_MOVESIZESTART..END
