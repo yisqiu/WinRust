@@ -276,6 +276,10 @@ fn start_pane(h: HWND, pane: usize, dir: PathBuf, pick: Option<String>) {
     let window = h as usize;
     std::thread::spawn(move || {
         let dir = if is_pc(&dir) { PathBuf::from(THIS_PC) } else { dir };
+        let (dir, pick) = if pick.is_none() && dir.is_file() {
+            let name = (pane == 0).then(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
+            (dir.parent().map(Path::to_owned).unwrap_or(dir), name)
+        } else { (dir, pick) };
         // Portable-device enumeration uses COM on the calling thread.
         let ole = unsafe { windows::Win32::System::Ole::OleInitialize(None) }.is_ok();
         let mut rows = rows_of_with(&dir, sort, grouped);
@@ -537,6 +541,26 @@ fn real_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     }
 }
 
+/// The desktop follows the user's file-system folder verb. Short-circuit our own
+/// binding so launching from our desktop needs neither a shell process nor COM.
+fn desktop_uses_explorer() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let path = w(r"Software\Classes\Directory\shell\open\command");
+    let mut command = [0u16; 1024];
+    let mut bytes = (command.len() * 2) as u32;
+    let result = unsafe { RegGetValueW(HKEY_CURRENT_USER, path.as_ptr(), ptr::null(), RRF_RT_REG_SZ,
+        ptr::null_mut(), command.as_mut_ptr().cast(), &mut bytes) };
+    if result != 0 { return true; }
+    let command = String::from_utf16_lossy(&command[..(bytes as usize / 2).saturating_sub(1)]);
+    let target = if let Some(quoted) = command.strip_prefix('"') {
+        quoted.split('"').next().unwrap_or_default()
+    } else {
+        command.split_whitespace().next().unwrap_or_default()
+    };
+    Path::new(target).file_name().and_then(|name| name.to_str())
+        .is_none_or(|name| name.eq_ignore_ascii_case("rust-explorer.exe"))
+}
+
 /// Enter / double click on a row.
 unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
     // a file inside a zip: a real copy in the temp folder first
@@ -548,7 +572,13 @@ unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
         _ => p,
     };
     if is_bin(&p) { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg("--bin").spawn(); }
-    else if is_dir && desk() { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg(p).spawn(); }
+    else if is_dir && desk() {
+        if !desktop_uses_explorer() {
+            unsafe { ShellExecuteW(h, w("open").as_ptr(), w(&p.to_string_lossy()).as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL); }
+        } else if !wake_resident_path(&p, false) {
+            let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg(p).spawn();
+        }
+    }
     else if is_dir { load(h, p) }
     else if sh::is_portable(&p) { let _ = sh::open_portable(h, &p); } // a file on a phone: the shell copies it out and opens it
     else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) && p.is_file() { load(h, p) } // a zip opens like a folder; "Extract here" is in its menu
@@ -892,31 +922,44 @@ fn give_to_open_window() -> bool {
 fn resident_window() -> HWND {
     unsafe {
         let mut after = ptr::null_mut();
+        let class = w("RustExplorer");
+        let marker = w(RESIDENT_PROPERTY);
         loop {
-            after = FindWindowExW(ptr::null_mut(), after, w("RustExplorer").as_ptr(), ptr::null());
-            if after.is_null() || !GetPropW(after, w(RESIDENT_PROPERTY).as_ptr()).is_null() { return after; }
+            after = FindWindowExW(ptr::null_mut(), after, class.as_ptr(), ptr::null());
+            if after.is_null() || !GetPropW(after, marker.as_ptr()).is_null() { return after; }
         }
     }
 }
 
-fn wake_resident() -> bool {
+/// Shell folder arguments arrive as absolute paths. Forward the path without probing the filesystem.
+fn wake_resident_path(path: &Path, activate: bool) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let h = resident_window();
+    if h.is_null() || (!activate && unsafe { IsWindowVisible(h) } != 0) { return false; }
+    let mut path = path.as_os_str().encode_wide().chain([0, 0]).collect::<Vec<_>>();
+    send_resident(h, if activate { ACTIVATE_MAGIC } else { RESIDENT_MAGIC }, &mut path)
+}
+
+fn send_resident(h: HWND, magic: usize, text: &mut [u16]) -> bool {
     unsafe {
-        let h = resident_window();
-        let activate = env::args().nth(1).as_deref() == Some("--activate");
-        if h.is_null() || (!activate && IsWindowVisible(h) != 0) { return false; }
-        let (dir, pick) = start_target();
-        let dir = std::path::absolute(&dir).unwrap_or(dir);
-        let text = w(&format!("{}\0{}", dir.display(), pick.unwrap_or_default()));
         let request = windows_sys::Win32::System::DataExchange::COPYDATASTRUCT {
-            dwData: if activate { ACTIVATE_MAGIC } else { RESIDENT_MAGIC }, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _,
+            dwData: magic, cbData: (text.len() * 2) as u32, lpData: text.as_mut_ptr() as *mut _,
         };
         let mut pid = 0;
         GetWindowThreadProcessId(h, &mut pid);
         AllowSetForegroundWindow(pid);
         let mut accepted = 0;
         SendMessageTimeoutW(h, WM_COPYDATA, 0, &request as *const _ as isize,
-            SMTO_ABORTIFHUNG, 500, &mut accepted) != 0 && accepted == 1
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &mut accepted) != 0 && accepted == 1
     }
+}
+
+fn wake_resident() -> bool {
+    let h = resident_window();
+    if h.is_null() || unsafe { IsWindowVisible(h) } != 0 { return false; }
+    let (dir, pick) = start_target();
+    let dir = std::path::absolute(&dir).unwrap_or(dir);
+    send_resident(h, RESIDENT_MAGIC, &mut w(&format!("{}\0{}", dir.display(), pick.unwrap_or_default())))
 }
 
 /// Another app asked the shell to show `p` in a folder window (SHOpenFolderAndSelectItems): open its folder here, select it, come to front.
@@ -2501,6 +2544,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
                 let request = Box::from_raw(wp as *mut String);
                 if let Some((dir, pick)) = parse_tab(request.strip_suffix('\0').unwrap_or(&request)) {
+                    ShowWindow(h, SW_SHOWNORMAL);
+                    SetForegroundWindow(h);
                     for pane in 0..2 {
                         in_pane(pane, || {
                             if cur_dir() != dir {
@@ -2509,8 +2554,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             }
                         });
                     }
-                    ShowWindow(h, SW_SHOWNORMAL);
-                    SetForegroundWindow(h);
                     start_pane(h, 0, dir.clone(), pick);
                     start_pane(h, 1, dir, None);
                 }
@@ -2915,6 +2958,13 @@ fn bin_wanted() -> bool {
 }
 
 fn main() {
+    let mut shell_args = env::args_os().skip(1);
+    let first = shell_args.next();
+    let activate = first.as_deref() == Some(std::ffi::OsStr::new("--activate"));
+    let fast_path = first.as_deref().map(Path::new).filter(|p| p.is_absolute());
+    let shell_request = shell_args.next().is_none() && (activate || fast_path.is_some());
+    if shell_request && wake_resident_path(fast_path.unwrap_or_else(|| Path::new("")), activate) { return; }
+
     let bin = bin_wanted();
     if let Some(t) = namespace_target().filter(|t| !bin && !is_pc(Path::new(t))) {
         // control.exe opens its own window; explorer.exe given a namespace address opens it directly (no folder verb involved)
@@ -2946,7 +2996,7 @@ fn main() {
         if !resident_window().is_null() { return; }
         RESIDENT.store(true, Relaxed);
     } else if !bin && env::args().nth(1).as_deref() != Some("--desktop")
-        && !env::args().any(|arg| arg == "--right") && wake_resident() { return; }
+        && !shell_request && !env::args().any(|arg| arg == "--right") && wake_resident() { return; }
     workspace_config::migrate();
     if !resident && !bin && env::args().nth(1).as_deref() != Some("--desktop") && !env::args().any(|arg| arg == "--right") && single_marker().exists() && give_to_open_window() { return; }
     sh::init();
