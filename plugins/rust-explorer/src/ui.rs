@@ -476,15 +476,21 @@ unsafe fn hits_row_whitespace(list: HWND, pane: usize, lp: LPARAM) -> bool {
     if put(head, HDM_GETITEMRECT, 0, &mut column as *mut _ as isize) == 0 { return false; }
     let left = bounds.left + column.left;
     let right = bounds.left + column.right;
-    if hit.pt.x < left + sc(7) || hit.pt.x >= right { return true; }
+    let icon_left = left + sc(16);
+    if hit.pt.x < icon_left || hit.pt.x >= right { return true; }
     let images = put(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
     let (mut iw, mut ih) = (0, 0);
     ImageList_GetIconSize(images as _, &mut iw, &mut ih);
+    let icon_end = icon_left + iw;
+    if hit.pt.x < icon_end { return false; }
+    let text_x = icon_end + sc(12);
+    // A painted selection has padding around the icon and the name, but the gap is background.
+    if hit.pt.x < text_x { return true; }
     if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
     let dc = GetDC(list);
     if dc.is_null() { return false; }
     let old = SelectObject(dc, FONTS.get().0 as HFONT);
-    let end = name_hit_end(dc, list_filename(&name), left + sc(16) + iw + sc(12), right);
+    let end = name_hit_end(dc, list_filename(&name), text_x, right);
     SelectObject(dc, old);
     ReleaseDC(list, dc);
     hit.pt.x >= end
