@@ -29,6 +29,7 @@ mod native_open;
 mod resident_pool;
 mod desktop_background;
 mod folder_sizes;
+mod full_search;
 mod zipx; // our own ZIP engine (deflate, inflate, container)
 mod jobs; // our own copier, ZIP packer, ZIP/7z unpacker (background, progress in the status line)
 mod shellwin; // registers the window as a shell window: "Show in folder" from other apps selects the file
@@ -1183,6 +1184,7 @@ fn apply_rows(h: HWND, dir: PathBuf, mut rows: Vec<Row>) {
     if !desk() {
         workspace::discard_type_filter(PANE.get());
         folder_sizes::new_listing(PANE.get());
+        full_search::cancel(PANE.get());
         folder_sizes::populate(&dir, &mut rows);
     }
     if !desk() && PANE.get() == 0 { unsafe { SetWindowTextW(h, w(&if is_pc(&dir) { label(&dir) } else { dir.to_string_lossy().into_owned() }).as_ptr()) }; }
@@ -1211,57 +1213,6 @@ fn apply_rows(h: HWND, dir: PathBuf, mut rows: Vec<Row>) {
         if desk() { desk::fill(list, n); } else { put(list, LVM_SETITEMCOUNT, n, 0); }
     }
     folder_sizes::schedule(h, PANE.get(), &dir, &size_rows);
-}
-
-/// Asks the rust-search service of drive `d` (see plugins/rust-search): terms in, one path per line out.
-/// None = no service for that drive or no access (its pipe is admin-only unless started with --allow).
-fn ask(d: char, q: &str) -> Option<String> {
-    use std::{fs::OpenOptions, io::{Read, Write}};
-    let mut p = OpenOptions::new().read(true).write(true).open(format!(r"\\.\pipe\rs-search-{d}")).ok()?;
-    p.write_all(q.as_bytes()).ok()?;
-    let (mut out, mut chunk) = (Vec::new(), [0u8; 1 << 16]);
-    // the server ends its reply by hanging up, which surfaces as a read error: treat any error as EOF
-    while let Ok(n @ 1..) = p.read(&mut chunk) { out.extend_from_slice(&chunk[..n]); }
-    Some(String::from_utf8_lossy(&out).into_owned())
-}
-
-/// Fills the list with search hits from every drive's service. Rows hold absolute paths, so joining them
-/// onto the current dir still yields the right file. Blocks the UI for the duration of the query (fast).
-/// Never call with ST borrowed.
-fn search(h: HWND, q: &str) {
-    start_generation(PANE.get(), true);
-    let mut rows = vec![];
-    let mut more = String::new();
-    let mut indexed = false; // some drive had a rust-search service
-    for d in 'A'..='Z' {
-        let Some(reply) = ask(d, q) else { continue };
-        indexed = true;
-        for line in reply.lines() {
-            if line.starts_with("... ") { more = format!(", {}", line.trim_start_matches("... ")); continue; }
-            let m = fs::metadata(line).ok();
-            rows.push(row(line.to_string(), m.as_ref()));
-        }
-    }
-    if !indexed {
-        // no rust-search installed: look through the current folder and below instead
-        let (local, cut, flipped) = local_search(&cur_dir(), q);
-        if flipped { more = tf!(" для «{}»", " for \u{201C}{}\u{201D}", ja: "「{}」として", pt: " para \u{201C}{}\u{201D}", zh: "（按「{}」）", flip_layout(q)); } // typed in the wrong layout: shown what was meant
-        rows = local;
-        if cut { more += t!(", остановлено: уточните запрос", ", stopped early: narrow the search", ja: "、中断: 検索範囲を狭めてください", pt: ", interrompido: refine a pesquisa", zh: "，已提前停止：请缩小搜索范围"); }
-    }
-    let n = rows.len();
-    let where_ = if indexed { "" } else { t!(" в этой папке", " in this folder", ja: "（このフォルダー内）", pt: " nesta pasta", zh: "（仅此文件夹）") };
-    let title = if n == 0 {
-        tf!("поиск: {} - ничего не найдено{}{}", "search: {} - nothing{}{}", ja: "検索: {} - 見つかりません{}{}", pt: "pesquisa: {} - nada encontrado{}{}", zh: "搜索：{} - 无结果{}{}", q, where_, "")
-    } else {
-        tf!("поиск: {} - совпадений: {}{}{}", "search: {} - {} hits{}{}", ja: "検索: {} - {} 件{}{}", pt: "pesquisa: {} - {} resultados{}{}", zh: "搜索：{} - {} 个结果{}{}", q, n, where_, more)
-    };
-    ui::set_search(Some(q.to_string()));
-    unsafe { SetWindowTextW(h, w(&title).as_ptr()) };
-    let list = ST.with_borrow_mut(|st| { st.rows = rows; st.list });
-    reset_thumbs();
-    put(list, LVM_DELETEALLITEMS, 0, 0);
-    put(list, LVM_SETITEMCOUNT, n, 0);
 }
 
 /// The same keys typed in the other layout (QWERTY <-> ЙЦУКЕН): "сфкпщ" -> "cargo", "ljrevtyns" -> "документы".
@@ -2811,6 +2762,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         let (sort, order) = sort_order();
                         let asc = sort != c || !order;
                         set_sort(c, asc);
+                        if c == 3 && let Some(q)=ui::search_text() {
+                            full_search::start(h,&q);
+                            return 0;
+                        }
                         let grouped = group_on();
                         let n = ST.with_borrow_mut(|st| {
                             st.rows.retain(|r| !r.hdr);
@@ -2975,6 +2930,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
                 0
             }),
+            full_search::READY => { full_search::handle(wp); 0 }
+            full_search::DATES => { full_search::dates(wp); 0 }
             WM_DIRSIZE => { folder_sizes::handle(wp); 0 }
             WM_DRIVE_CAPACITY => { folder_sizes::handle_capacity(h, wp); 0 }
             WM_THUMB => {
@@ -2999,7 +2956,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     let p = PathBuf::from(String::from_utf16_lossy(&buf[..n]).trim().trim_matches('"'));
                     let text = String::from_utf16_lossy(&buf[..n]);
                     if let Some(q) = text.trim().strip_prefix('?') {
-                        if !q.trim().is_empty() { search(h, q.trim()); SetFocus(list); return 0; } // keep the query in the bar
+                        if !q.trim().is_empty() { full_search::start(h, q.trim()); SetFocus(list); return 0; } // keep the query in the bar
                     } else {
                         let p = if p.is_relative() && !is_pc(&p) && !sh::is_portable(&p) { cur_dir().join(p) } else { p };
                         if is_pc(&p) || p.is_dir() || sh::is_portable(&p) || zipx::split_zip(&p).is_some() { load(h, p); }

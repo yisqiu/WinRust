@@ -102,7 +102,6 @@ const FOOT_H: i32 = 34;
 const MAX_ROWS: usize = 7;
 const RADIUS: i32 = 14;
 
-const T_DEBOUNCE: usize = 1;
 const T_ANIM: usize = 2;
 const T_CARET: usize = 3;
 
@@ -119,6 +118,8 @@ struct St {
     fonts: [isize; 5],
     text: Vec<u16>,
     results: Vec<String>,
+    file_sizes: HashMap<String,u64>,
+    search_sort: winrust_common::search::SearchOrder,
     top: usize, // first visible result
     sel: usize,
     sel_f: f32, // animated selection row, relative to `top`
@@ -161,11 +162,6 @@ fn rgb(c: Rgb) -> u32 {
 }
 fn argb(c: Rgb) -> u32 {
     0xff00_0000 | (c.0 as u32) << 16 | (c.1 as u32) << 8 | c.2 as u32
-}
-
-/// Asks every drive's service, in drive order; a drive whose service is down or busy is skipped.
-fn ask(q: &str) -> Vec<String> {
-    winrust_common::search::ask_all(q)
 }
 
 fn is_app(path: &str) -> bool {
@@ -244,6 +240,7 @@ unsafe fn show(h: HWND, run: bool) {
     };
     st(|s| {
         s.text.clear();
+        s.file_sizes.clear();
         s.all = false;
         s.run = run;
         // Run mode opens on the recent history; search starts empty
@@ -314,27 +311,55 @@ unsafe fn step(h: HWND) {
 // (Windows killed the launcher once for exactly that). Only the newest query's answer is applied.
 const WM_RESULTS: u32 = WM_APP + 8;
 static QUERY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static ANSWER: std::sync::Mutex<Option<(u64, Vec<String>)>> = std::sync::Mutex::new(None);
+struct SearchAnswer {
+    seq:u64, results:Vec<String>, sizes:HashMap<String,u64>, query:String, start:Instant, indexed:usize,
+    order:winrust_common::search::SearchOrder,
+}
+struct QueryJob {
+    seq:u64, hwnd:usize, query:String, start:Instant, order:winrust_common::search::SearchOrder,
+    mods:Vec<winrust_common::mods::Mod>, scripts:Vec<Option<std::sync::Arc<script::Script>>>,
+}
+static ANSWER: std::sync::Mutex<Option<SearchAnswer>> = std::sync::Mutex::new(None);
+
+fn qa_search_log()->Option<std::ffi::OsString> {
+    option_env!("WINRUST_QA_PIPE_SUFFIX").and_then(|_|std::env::var_os("WINRUST_QA_SEARCH_LOG"))
+}
+
+unsafe fn cycle_sort(h:HWND) {
+    use winrust_common::search::SearchOrder::*;
+    st(|s|s.search_sort=match s.search_sort {Rank=>SizeDesc,SizeDesc=>SizeAsc,SizeAsc=>Rank});
+    refresh(h);
+    InvalidateRect(h,null(),0);
+}
 
 unsafe fn refresh(h: HWND) {
-    use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::{OnceLock, atomic::Ordering::SeqCst, mpsc};
+    static WORKER:OnceLock<mpsc::Sender<QueryJob>>=OnceLock::new();
     let q = st(|s| String::from_utf16_lossy(&s.text));
     let seq = QUERY_SEQ.fetch_add(1, SeqCst) + 1;
-    if q.trim().is_empty() {
-        return apply_results(h, vec![]);
-    }
-    let hw = h as isize;
-    let mods = st(|s| s.mods.clone());
-    let scripts: Vec<_> = st(|s| s.scripts.iter().map(|x| x.2.clone()).collect());
-    std::thread::spawn(move || {
-        let mut res = quick::answers(&q, &mods, winrust_common::proc::list);
-        res.extend(mods_rt::search_rows(&q, &scripts));
-        res.extend(ask(&q));
-        if QUERY_SEQ.load(SeqCst) == seq {
-            *ANSWER.lock().unwrap() = Some((seq, res));
-            unsafe { PostMessageW(hw as HWND, WM_RESULTS, 0, 0) };
-        }
+    if q.trim().is_empty() { return apply_results(h,vec![]); }
+    let job=st(|s|QueryJob {seq,hwnd:h as usize,query:q,start:Instant::now(),order:s.search_sort,
+        mods:s.mods.clone(),scripts:s.scripts.iter().map(|x|x.2.clone()).collect()});
+    let tx=WORKER.get_or_init(||{
+        let (tx,rx)=mpsc::channel::<QueryJob>();
+        std::thread::spawn(move||while let Ok(mut job)=rx.recv(){
+            while let Ok(new)=rx.try_recv(){job=new;}
+            if QUERY_SEQ.load(SeqCst)!=job.seq{continue;}
+            let mut results=quick::answers(&job.query,&job.mods,winrust_common::proc::list);
+            results.extend(mods_rt::search_rows(&job.query,&job.scripts));
+            let mut sizes=HashMap::new();
+            let indexed=winrust_common::search::search_all(&job.query,job.order).map_or(0,|page|{
+                for hit in page.hits {sizes.insert(hit.path.clone(),hit.bytes);results.push(hit.path);}
+                page.indexed
+            });
+            if QUERY_SEQ.load(SeqCst)==job.seq {
+                *ANSWER.lock().unwrap()=Some(SearchAnswer {seq:job.seq,results,sizes,query:job.query,start:job.start,indexed,order:job.order});
+                unsafe {PostMessageW(job.hwnd as HWND,WM_RESULTS,0,0);}
+            }
+        });
+        tx
     });
+    let _=tx.send(job);
 }
 
 unsafe fn apply_results(h: HWND, res: Vec<String>) {
@@ -743,7 +768,6 @@ unsafe fn text_changed(h: HWND) {
         apply_results(h, res);
         st(|s| s.run_src = src);
     } else if st(|s| s.text.is_empty()) {
-        KillTimer(h, T_DEBOUNCE);
         st(|s| {
             s.results.clear();
             (s.top, s.sel, s.sel_f) = (0, 0, 0.0);
@@ -751,7 +775,7 @@ unsafe fn text_changed(h: HWND) {
         });
         start_anim(h);
     } else {
-        SetTimer(h, T_DEBOUNCE, 70, None); // wait for a pause in typing before asking
+        refresh(h);
     }
     InvalidateRect(h, null(), 0);
 }
@@ -806,17 +830,13 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_ACTIVATE => {
-            if (wp & 0xffff) as u32 == WA_INACTIVE && st(|s| s.ta > 0.0 && !s.busy && !matches!(s.purge, Some(Purge::Scanning(_) | Purge::Working(_)))) {
+            if (wp & 0xffff) as u32 == WA_INACTIVE && qa_search_log().is_none() && st(|s| s.ta > 0.0 && !s.busy && !matches!(s.purge, Some(Purge::Scanning(_) | Purge::Working(_)))) {
                 hide(h);
             }
             0
         }
         WM_TIMER => {
             match wp {
-                T_DEBOUNCE => {
-                    KillTimer(h, T_DEBOUNCE);
-                    refresh(h);
-                }
                 T_ANIM => step(h),
                 mods_rt::T_MODS => mods_rt::tick(),
                 T_CARET => {
@@ -907,6 +927,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                     InvalidateRect(h, null(), 0);
                 }
                 VK_DELETE if st(|s| s.all) => backspace(h, false),
+                0x53 if ctrl && st(|s| !s.run && s.rename.is_none()) => {
+                    cycle_sort(h);
+                }
                 0x43 if ctrl => set_clip(&st(|s| String::from_utf16_lossy(&s.text))),
                 0x58 if ctrl => {
                     set_clip(&st(|s| String::from_utf16_lossy(&std::mem::take(&mut s.text))));
@@ -973,6 +996,12 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_LBUTTONUP => {
+            let (x,y)=((lp&0xffff) as i16 as i32,((lp>>16)&0xffff) as i16 as i32);
+            if st(|s| !s.run && s.rename.is_none() && s.purge.is_none() && s.menu.is_none() && !s.results.is_empty()
+                && x >= ((W-140) as f32*s.scale) as i32 && y >= s.th as i32-(FOOT_H as f32*s.scale) as i32) {
+                cycle_sort(h);
+                return 0;
+            }
             if st(|s| s.purge.is_some()) {
                 if let Some(i) = purge_hit((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32) {
                     purge_press(h, i);
@@ -1001,9 +1030,22 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_RESULTS => {
             let a = ANSWER.lock().unwrap().take();
             // drop answers to queries the user has typed past, or that arrive after the card closed
-            if let Some((seq, res)) = a {
-                if seq == QUERY_SEQ.load(std::sync::atomic::Ordering::SeqCst) && st(|s| s.ta > 0.0 && s.rename.is_none()) {
-                    apply_results(h, res);
+            if let Some(res) = a {
+                if res.seq == QUERY_SEQ.load(std::sync::atomic::Ordering::SeqCst) && st(|s| s.ta > 0.0 && s.rename.is_none()) {
+                    let SearchAnswer { results, sizes, query, start, indexed, order, .. }=res;
+                    st(|s| s.file_sizes=sizes);
+                    apply_results(h, results);
+                    st(|s| s.height=s.th); // first screen should not wait for the height animation
+                    step(h);
+                    if let Some(log)=qa_search_log() {
+                        UpdateWindow(h);
+                        let visible=st(|s| s.results.iter().filter_map(|p|s.file_sizes.get(p).copied()).take(10).collect::<Vec<_>>());
+                        use std::io::Write;
+                        if let Ok(mut f)=fs::OpenOptions::new().create(true).append(true).open(log) {
+                            let _=writeln!(f,"LAUNCHER query={query:?} sort={order:?} indexed={indexed} rows={} elapsed_ms={:.3} sizes={visible:?}",
+                                st(|s|s.results.len()), start.elapsed().as_secs_f64()*1000.);
+                        }
+                    }
                 }
             }
             0
@@ -1176,7 +1218,6 @@ unsafe fn begin_rename(h: HWND, p: &str) {
         ask_box(h, winrust_common::t!("Это защищённое системное расположение.", "This is a protected system location.", ja: "これは保護されたシステムの場所です。", pt: "Este é um local protegido do sistema.", zh: "这是受保护的系统位置。"), MB_OK | MB_ICONWARNING);
         return;
     }
-    KillTimer(h, T_DEBOUNCE);
     st(|s| {
         let name = p.rsplit('\\').next().unwrap_or(p);
         s.saved = std::mem::replace(&mut s.text, name.encode_utf16().collect());
@@ -1496,13 +1537,14 @@ struct View {
     scale: f32,
     fonts: [isize; 5],
     text: Vec<u16>,
-    rows: Vec<(String, String, isize, String)>, // title, subtitle, icon, glyph (instant rows)
+    rows: Vec<(String, String, isize, String, String)>, // title, subtitle, icon, glyph, bytes
     total: usize,
     sel_f: f32,
     caret: bool,
     all: bool,
     renaming: bool,
     menu: Option<(i32, i32, usize)>, // left, top, hot item
+    order: winrust_common::search::SearchOrder,
     menu_pinned: bool, // the menu's file is already in Start: item 3 reads "Remove from Start"
     purge: Option<PView>,
     run: bool,
@@ -1736,7 +1778,8 @@ unsafe fn paint(h: HWND) {
         text: s.text.clone(),
         rows: s.results.iter().enumerate().skip(s.top).take(MAX_ROWS).map(|(i, p)| {
             let (a, b) = if s.run { run_labels(p, s.run_src.get(i).copied()) } else { labels(p) };
-            (a, b, s.icons.get(p).copied().unwrap_or(0), quick::split(p).map_or(String::new(), |q| q.2.to_string()))
+            let bytes=if s.run {String::new()} else {s.file_sizes.get(p).map_or_else(String::new,|&b|size_text(b))};
+            (a, b, s.icons.get(p).copied().unwrap_or(0), quick::split(p).map_or(String::new(), |q| q.2.to_string()),bytes)
         }).collect(),
         total: s.results.len(),
         sel_f: s.sel_f,
@@ -1747,6 +1790,7 @@ unsafe fn paint(h: HWND) {
             let (l, t, ..) = menu_rect(s, m);
             (l, t, m.hot)
         }),
+        order: s.search_sort,
         menu_pinned: s.menu.as_ref().is_some_and(|m| start_pinned(&m.path)),
         purge: purge_view(s),
         run: s.run,
@@ -1861,7 +1905,7 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         return;
     }
 
-    for (i, (name, sub, icon, glyph)) in v.rows.iter().enumerate() {
+    for (i, (name, sub, icon, glyph, bytes)) in v.rows.iter().enumerate() {
         let y0 = rows_top + (i as f32 * row_h) as i32;
         let isz = p(28);
         if !glyph.is_empty() {
@@ -1871,7 +1915,11 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         }
         let (left, right) = (p(PAD + 16 + 28 + 14), w - p(PAD + 14));
         text(dc, v.fonts[F_NAME], c_text(), RECT { left, top: y0 + p(7), right, bottom: y0 + p(29) }, name, DT_SINGLELINE | DT_END_ELLIPSIS);
-        text(dc, v.fonts[F_PATH], c_dim(), RECT { left, top: y0 + p(29), right, bottom: y0 + p(47) }, sub, DT_SINGLELINE | DT_END_ELLIPSIS);
+        let sub_end=if bytes.is_empty(){right}else{right-p(92)};
+        text(dc, v.fonts[F_PATH], c_dim(), RECT { left, top: y0 + p(29), right:sub_end, bottom: y0 + p(47) }, sub, DT_SINGLELINE | DT_END_ELLIPSIS);
+        if !bytes.is_empty(){
+            text(dc,v.fonts[F_PATH],c_dim(),RECT {left:sub_end,top:y0+p(29),right,bottom:y0+p(47)},bytes,DT_SINGLELINE|DT_RIGHT);
+        }
     }
     let foot_y = rows_top + (nrows as f32 * row_h) as i32;
     let more = if v.total > nrows { format!("   \u{2022}   {}", results_text(v.total)) } else { String::new() };
@@ -1889,6 +1937,16 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         },
         DT_SINGLELINE | DT_VCENTER,
     );
+
+    if !v.run && !v.renaming {
+        use winrust_common::search::SearchOrder::*;
+        let label=match v.order {
+            Rank=>winrust_common::t!("Ctrl+S Размер", "Ctrl+S Size", ja:"Ctrl+S サイズ",pt:"Ctrl+S Tamanho",zh:"Ctrl+S 大小"),
+            SizeAsc=>winrust_common::t!("Размер ↑", "Size ↑", ja:"サイズ ↑",pt:"Tamanho ↑",zh:"大小 ↑"),
+            SizeDesc=>winrust_common::t!("Размер ↓", "Size ↓", ja:"サイズ ↓",pt:"Tamanho ↓",zh:"大小 ↓"),
+        };
+        text(dc,v.fonts[F_HINT],c_accent(),RECT {left:w-p(140),top:foot_y+p(4),right:w-p(PAD+14),bottom:foot_y+p(FOOT_H)},label,DT_SINGLELINE|DT_VCENTER|DT_RIGHT);
+    }
 
     if let Some((l, t, hot)) = v.menu {
         let (mw, pad, ih) = (p(MENU_W), p(MENU_PAD), p(MENU_ITEM_H));
@@ -1988,16 +2046,20 @@ fn main() {
         st(|s| s.scale = scale);
         apply_style(main);
 
-        if RegisterHotKey(main, 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32) == 0 {
+        if qa_search_log().is_some() {
+            show(main,false);
+        } else if RegisterHotKey(main, 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32) == 0 {
             MessageBoxW(null_mut(), wide(winrust_common::t!("Alt+Space занят (запускатель уже работает?)", "Alt+Space is taken (is the launcher already running?)", ja: "Alt+Space は使用中です（ランチャーが既に実行中では？）", pt: "Alt+Space está em uso (o iniciador já está em execução?)", zh: "Alt+Space 已被占用（启动器是否已在运行？）")).as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);
             return;
         }
-        load_mods(main);
-        run_startups(&st(|s| s.mods.clone()));
+        if qa_search_log().is_none() {
+            load_mods(main);
+            run_startups(&st(|s| s.mods.clone()));
+        }
         // SearchHost is started by svchost as a packaged app, which ignores the IFEO block the installer sets: end it whenever it appears.
         // Only when the installer's block is present (an uninstalled / unblocked setup must get its search back).
         let blocked = winrust_common::reg::exists(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SearchHost.exe", Some("Debugger"));
-        if blocked {
+        if blocked && qa_search_log().is_none() {
             std::thread::spawn(|| search_host_guard());
         }
         let mut msg: MSG = zeroed();

@@ -54,10 +54,15 @@ pub fn ask_all(q: &str) -> Vec<String> {
 /// One request for the direct subdirectories of a fixed local NTFS folder.
 /// The result stays off the UI thread; only read bytes already in the pipe.
 pub fn dir_sizes(d: char, path: &str) -> Option<std::collections::HashMap<String, [u64; 3]>> {
+    if path.len() > 4000 || path.contains(['\t', '\r', '\n']) { return None; }
+    let data=exchange(d,&format!("dirsizes\t{path}"),70)?;
+    parse_dir_sizes(&data)
+}
+
+fn exchange(d:char, query:&str, timeout_ms:u64)->Option<Vec<u8>> {
     use std::{os::windows::io::AsRawHandle, ptr, thread, time::{Duration, Instant}};
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-    if path.len() > 4000 || path.contains(['\t', '\r', '\n']) { return None; }
-    let deadline = Instant::now() + Duration::from_millis(70);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let name = pipe_name(d);
     let mut pipe = loop {
         match OpenOptions::new().read(true).write(true).open(&name) {
@@ -66,7 +71,7 @@ pub fn dir_sizes(d: char, path: &str) -> Option<std::collections::HashMap<String
             _ => return None,
         }
     };
-    pipe.write_all(format!("dirsizes\t{path}").as_bytes()).ok()?;
+    pipe.write_all(query.as_bytes()).ok()?;
     let mut data = Vec::new();
     let mut chunk = [0u8; 16 << 10];
     while Instant::now() < deadline {
@@ -85,11 +90,72 @@ pub fn dir_sizes(d: char, path: &str) -> Option<std::collections::HashMap<String
             _ => break,
         }
     }
-    let body = std::str::from_utf8(&data).ok()?.strip_prefix("DIRSIZES1\n")?.strip_suffix("END\n")?;
+    data.ends_with(b"\nEND\n").then_some(data)
+}
+
+fn parse_dir_sizes(data:&[u8])->Option<std::collections::HashMap<String,[u64;3]>> {
+    let body = std::str::from_utf8(data).ok()?.strip_prefix("DIRSIZES1\n")?.strip_suffix("END\n")?;
     body.lines().map(|row| {
         let mut fields = row.split('\t');
         let name = fields.next()?.to_owned();
         let sizes = [fields.next()?.parse().ok()?, fields.next()?.parse().ok()?, fields.next()?.parse().ok()?];
         (fields.next().is_none()).then_some((name, sizes))
     }).collect()
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SearchOrder { #[default] Rank, SizeAsc, SizeDesc }
+
+impl SearchOrder {
+    fn key(self) -> &'static str {
+        match self { Self::Rank => "rank", Self::SizeAsc => "asc", Self::SizeDesc => "desc" }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchHit { pub path:String, pub directory:bool, pub bytes:u64 }
+
+#[derive(Default)]
+pub struct SearchPage { pub hits:Vec<SearchHit>, pub total:usize, pub indexed:usize }
+
+pub fn search_drive(drive:char, query:&str, order:SearchOrder) -> Option<SearchPage> {
+    if query.len()>2000 || query.contains(['\t','\r','\n']) { return None; }
+    let bytes=exchange(drive,&format!("search\t{}\t{query}",order.key()),70)?;
+    let mut lines=std::str::from_utf8(&bytes).ok()?.lines();
+    let indexed=lines.next()?.strip_prefix("SEARCH1\t")?.parse().ok()?;
+    let mut page=SearchPage {indexed,..Default::default()};
+    for line in lines.by_ref() {
+        if let Some(total)=line.strip_prefix("TOTAL\t") {
+            page.total=total.parse().ok()?;
+            break;
+        }
+        if line=="END" && query.trim().is_empty(){return Some(page);}
+        let mut f=line.splitn(3,'\t');
+        let directory=match f.next()? {"0"=>false,"1"=>true,_=>return None};
+        let bytes=f.next()?.parse().ok()?;
+        page.hits.push(SearchHit {path:f.next()?.to_owned(),directory,bytes});
+    }
+    (lines.next()==Some("END")).then_some(page)
+}
+
+pub fn search_all(query:&str, order:SearchOrder) -> Option<SearchPage> {
+    let pages=std::thread::scope(|scope| {
+        let jobs:Vec<_>=drive_letters().into_iter()
+            .map(|d| scope.spawn(move || search_drive(d,query,order))).collect();
+        jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect::<Vec<_>>()
+    });
+    if pages.is_empty(){return None;}
+    let mut merged=SearchPage::default();
+    for page in pages {
+        merged.hits.extend(page.hits);
+        merged.total+=page.total;
+        merged.indexed+=page.indexed;
+    }
+    match order {
+        SearchOrder::Rank=>{},
+        SearchOrder::SizeAsc=>merged.hits.sort_by(|a,b| a.bytes.cmp(&b.bytes).then(a.path.cmp(&b.path))),
+        SearchOrder::SizeDesc=>merged.hits.sort_by(|a,b| b.bytes.cmp(&a.bytes).then(a.path.cmp(&b.path))),
+    }
+    merged.hits.truncate(100);
+    Some(merged)
 }

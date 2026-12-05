@@ -40,6 +40,8 @@ thread_local! {
 
 /// The list shows search hits for `q` (None: a folder again); the pill says so instead of showing the path.
 pub fn set_search(q: Option<String>) { SEARCHING.with(|s| s[PANE.get()].replace(q)); }
+pub fn search_text() -> Option<String> { SEARCHING.with(|s| s[PANE.get()].borrow().clone()) }
+fn searching() -> bool { SEARCHING.with(|s| s[PANE.get()].borrow().is_some()) }
 
 /// Folder of the path part `i` of the address pill.
 pub fn crumb_path(i: usize) -> Option<PathBuf> { CRUMBS.with(|c| c[PANE.get()].borrow().get(i).map(|x| x.1.clone())) }
@@ -340,7 +342,9 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             SelectObject(dc, f_det as HFONT);
             let dim = pal().dim;
             text(dc, &friendly_date(time), rc(cols[1].left + sc(9), r.top, cols[1].right - sc(5), r.bottom), dim, DT_LEFT);
-            let bytes = if is_dir {
+            let bytes = if searching() {
+                if size==0 { "0 B".into() } else { size_text(size) }
+            } else if is_dir {
                 folder_sizes::folder_text(GetParent(list), PANE.get(), &dir, &name, time)
             } else { size_text(size) };
             text(dc, &bytes, rc(cols[3].left, r.top, cols[3].right - sc(9), r.bottom), dim, DT_RIGHT);
@@ -969,6 +973,10 @@ unsafe fn chrome_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, right: bool) -> L
             PostMessageW(GetParent(h), WM_UI, act | (usize::from(right) << 16), idx);
         }
         WM_COMMAND if workspace::filter_command(lp as HWND, (wp >> 16) as u16) => { InvalidateRect(h, ptr::null(), 0); }
+        WM_COMMAND if (wp >> 16) == EN_CHANGE as usize => {
+            full_search::input(GetParent(h),lp as HWND);
+            InvalidateRect(h,ptr::null(),0);
+        }
         WM_COMMAND if (wp >> 16) == 0x0100 || (wp >> 16) == 0x0200 => {
             // edit got / lost focus: shown only while typing (the path parts otherwise), outline colour
             ShowWindow(lp as HWND, if (wp >> 16) == 0x0100 { SW_SHOW } else { SW_HIDE });

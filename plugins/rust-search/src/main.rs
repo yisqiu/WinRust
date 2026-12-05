@@ -21,6 +21,7 @@ mod dirpipe;
 mod hardnames;
 mod linktot;
 mod scm;
+mod sizesearch;
 use common::*;
 use windows_sys::Win32::{
     Foundation::*,
@@ -47,10 +48,18 @@ struct Index {
     ents: Vec<Ent>,
     sizes: sizes::Sizes,
     children: dirpipe::Children,
+    epoch: u64,
+    names_revision: u64,
     links: linktot::Links,
     arena: Vec<u8>,
     live: usize,
     garbage: usize, // arena bytes owned by deleted/renamed entries
+}
+
+fn new_epoch()->u64 {
+    use std::sync::atomic::{AtomicU64,Ordering::Relaxed};
+    static EPOCH:AtomicU64=AtomicU64::new(1);
+    EPOCH.fetch_add(1,Relaxed)
 }
 
 const MAGIC: &[u8; 8] = b"RSIDX003";
@@ -59,7 +68,7 @@ const MAX_REC: usize = 1 << 28; // ignore absurd record numbers rather than allo
 
 impl Index {
     fn new() -> Self {
-        Self::default()
+        Self {epoch:new_epoch(),..Self::default()}
     }
 
     fn len(&self) -> usize {
@@ -78,6 +87,8 @@ impl Index {
             }
             self.ents.resize(rec + 1, Ent::default());
         }
+        if self.get(rec as u32)==Some(((parent & REC_MASK) as u32,name)) {return;}
+        self.names_revision=self.names_revision.wrapping_add(1);
         let old = self.ents[rec].len as usize;
         if old > 0 {
             self.garbage += old;
@@ -102,6 +113,7 @@ impl Index {
                 self.garbage += e.len as usize;
                 e.len = 0;
                 self.live -= 1;
+                self.names_revision=self.names_revision.wrapping_add(1);
             }
         }
     }
@@ -198,7 +210,7 @@ impl Index {
             ents.push(e);
         }
         if seen != live { return None; }
-        let mut idx = Index { ents, sizes, children: Default::default(), links, arena, live, garbage: arena_len.saturating_sub(used) };
+        let mut idx = Index { ents, sizes, children: Default::default(), links, epoch:new_epoch(), names_revision:0, arena, live, garbage: arena_len.saturating_sub(used) };
         idx.rebuild_children();
         Some((idx, jid, usn))
     }
@@ -511,16 +523,34 @@ fn contains_ci(name: &str, t: &str) -> bool {
 
 /// Ranked paths (exact name, then name starts with first term, then the rest; shorter names first) and total hit count.
 fn query(idx: &Index, drive: char, terms: &[String]) -> (Vec<String>, usize) {
-    // Shortcuts (.lnk) are candidates first: Start Menu entries are how apps get found, and a plain
-    // name-length cut could drop "Google Chrome.lnk" behind hundreds of chrome_*.pak files.
-    let mut hits: Vec<(u8, u8, usize, u32)> = idx.par_filter_map(|rec, n| {
-        if !terms.iter().all(|t| contains_ci(n, t)) {
-            return None;
-        }
-        let n = n.to_lowercase(); // only for the few hits
-        let rank = if n == terms[0] { 0 } else if n.starts_with(&terms[0]) { 1 } else { 2 };
-        Some((!(n.ends_with(".lnk") || n.ends_with(".exe")) as u8, rank, n.len(), rec))
+    let (rows,total)=query_ranked(idx,drive,terms);
+    (rows.into_iter().map(|(_,p)| p).collect(),total)
+}
+
+fn query_ranked(idx: &Index, drive: char, terms: &[String]) -> (Vec<(u32,String)>, usize) {
+    let hits=idx.par_filter_map(|id,n| {
+        if !terms.iter().all(|t|contains_ci(n,t)){return None;}
+        rank_hit(id,n,terms)
     });
+    rank_paths(idx,drive,hits)
+}
+
+fn rank_hit(rec:u32,n:&str,terms:&[String])->Option<(u8,u8,usize,u32)> {
+    let first=terms.first()?;
+    if n.is_ascii() {
+        let bytes=n.as_bytes();
+        let prefix=bytes.get(..first.len()).is_some_and(|x|x.eq_ignore_ascii_case(first.as_bytes()));
+        let rank=if !prefix{2}else if n.len()==first.len(){0}else{1};
+        let app=bytes.get(bytes.len().saturating_sub(4)..)
+            .is_some_and(|x|x.eq_ignore_ascii_case(b".lnk")||x.eq_ignore_ascii_case(b".exe"));
+        return Some((u8::from(!app),rank,n.len(),rec));
+    }
+    let n=n.to_lowercase();
+    let rank=if n==*first {0}else if n.starts_with(first){1}else{2};
+    Some((!(n.ends_with(".lnk")||n.ends_with(".exe")) as u8,rank,n.len(),rec))
+}
+
+fn rank_paths(idx:&Index,drive:char,mut hits:Vec<(u8,u8,usize,u32)>)->(Vec<(u32,String)>,usize) {
     let total = hits.len();
     // shortcut: ties beyond the best CAND candidates are cut in arbitrary order; raise CAND if that ever shows.
     const CAND: usize = 1000;
@@ -530,18 +560,18 @@ fn query(idx: &Index, drive: char, terms: &[String]) -> (Vec<String>, usize) {
     }
     // Order: Start Menu apps, other shortcuts (.lnk), .exe files, everything else; inside a tier by name match rank;
     // ties: OS component stores (WinSxS, WindowsApps) last, then shorter paths first.
-    let mut paths: Vec<(u8, u8, u8, usize, String)> = hits
+    let mut paths: Vec<(u8, u8, u8, usize, String,u32)> = hits
         .into_iter()
         .map(|(_, rank, _, f)| {
             let p = full_path(idx, drive, f);
             let l = p.to_lowercase();
             let tier = if l.ends_with(".lnk") { if l.contains(START_MENU) { 0 } else { 1 } } else if l.ends_with(".exe") { 2 } else { 3 };
             let junk = JUNK.iter().any(|j| l.contains(j)) as u8;
-            (tier, rank, junk, p.len(), p)
+            (tier, rank, junk, p.len(), p,f)
         })
         .collect();
     paths.sort_unstable();
-    (paths.into_iter().take(SHOW).map(|t| t.4).collect(), total)
+    (paths.into_iter().take(SHOW).map(|t| (t.5,t.4)).collect(), total)
 }
 
 const START_MENU: &str = "\\start menu\\programs\\";
@@ -612,6 +642,7 @@ fn serve(drive: char, allow: Option<String>, ready: impl FnOnce(Arc<RwLock<Share
         return Err(format!("cannot create pipe (error {}); is a server already running?", unsafe { GetLastError() }));
     }
     ready(idx.clone());
+    let mut search_cache=sizesearch::Matches::default();
     loop {
         let ok = unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) };
         if ok != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED {
@@ -622,6 +653,8 @@ fn serve(drive: char, allow: Option<String>, ready: impl FnOnce(Arc<RwLock<Share
                 let request = String::from_utf8_lossy(&buf[..n]);
                 let out = if let Some(path) = request.strip_prefix("dirsizes\t") {
                     idx.read().unwrap().idx.dir_sizes(drive, path)
+                } else if let Some(query)=request.strip_prefix("search\t") {
+                    sizesearch::render(&idx.read().unwrap().idx,drive,query,&mut search_cache)
                 } else {
                     let terms = split_terms(&request);
                     if terms.is_empty() { String::new() } else { render(&idx.read().unwrap().idx, drive, &terms) }
