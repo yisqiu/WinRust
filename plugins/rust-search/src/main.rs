@@ -22,6 +22,7 @@ mod hardnames;
 mod linktot;
 mod scm;
 mod sizesearch;
+mod snapshot_map;
 use common::*;
 use windows_sys::Win32::{
     Foundation::*,
@@ -181,7 +182,9 @@ impl Index {
 
     /// Inverse of write_to. None for anything that is not a fully consistent snapshot: the arena is read
     /// back through `from_utf8_unchecked`, so every live name is re-validated here.
-    fn read_from(b: &[u8]) -> Option<(Index, u64, i64)> {
+    fn read_from(b: &[u8]) -> Option<(Index, u64, i64)> { Self::decode(b, None) }
+
+    fn decode(b: &[u8], mapping: Option<(&File, bool)>) -> Option<(Index, u64, i64)> {
         const HEADER: usize = 8 + 5 * 8;
         if b.len() < HEADER || &b[..8] != MAGIC {
             return None;
@@ -196,7 +199,13 @@ impl Index {
         let count = usize::try_from(u64::from_le_bytes(tail.get(..8)?.try_into().ok()?)).ok()?;
         let split = count.checked_mul(24)?.checked_add(8)?;
         let (size_bytes, link_bytes) = tail.split_at_checked(split)?;
-        let sizes = sizes::Sizes::read(size_bytes, n_ents)?;
+        if count > n_ents { return None; }
+        let sizes = match mapping {
+            Some((file, alternative)) if count != 0 => snapshot_map::Snapshot::region(file, arena_end + 8, count * 24).ok()
+                .and_then(|map| sizes::Sizes::from_mapping(Arc::new(map), 0, count, alternative))
+                .or_else(|| sizes::Sizes::read(size_bytes, n_ents))?,
+            _ => sizes::Sizes::read(size_bytes, n_ents)?,
+        };
         let links = linktot::Links::read(link_bytes, n_ents)?;
         let (mut ents, mut seen, mut used) = (Vec::with_capacity(n_ents), 0usize, 0usize);
         for c in b[HEADER..HEADER + n_ents * 12].chunks_exact(12) {
@@ -440,19 +449,42 @@ fn index_path(drive: char) -> Option<PathBuf> {
 
 /// The saved index and the journal position to resume from, if it still fits this volume's journal.
 fn load_saved(drive: char, j: &USN_JOURNAL_DATA_V0) -> Option<(Index, i64)> {
-    let (idx, jid, usn) = Index::read_from(&fs::read(index_path(drive)?).ok()?)?;
-    changes::journal_covers(j, jid, usn).then_some((idx, usn))
+    let primary = index_path(drive)?;
+    let mut choices: Vec<_> = [(false, primary.clone()), (true, primary.with_extension("alt.bin"))].into_iter()
+        .filter_map(|(alt, path)| {
+            let mut file = File::open(path).ok()?;
+            let mut header = [0; 24];
+            file.read_exact(&mut header).ok()?;
+            if &header[..8] != MAGIC { return None; }
+            let jid = u64::from_le_bytes(header[8..16].try_into().ok()?);
+            let usn = i64::from_le_bytes(header[16..24].try_into().ok()?);
+            changes::journal_covers(j, jid, usn).then_some((usn, alt, file))
+        }).collect();
+    choices.sort_unstable_by_key(|(usn, _, _)| std::cmp::Reverse(*usn));
+    for (usn, alternative, mut file) in choices {
+        let decoded = if let Ok(map) = snapshot_map::Snapshot::open(&file) {
+            Index::decode(map.bytes(), Some((&file, alternative)))
+        } else {
+            use std::io::{Seek, SeekFrom};
+            let mut bytes = Vec::new();
+            file.seek(SeekFrom::Start(0)).ok().and_then(|_| file.read_to_end(&mut bytes).ok())
+                .and_then(|_| Index::read_from(&bytes))
+        };
+        if let Some((idx, _, _)) = decoded { return Some((idx, usn)); }
+    }
+    None
 }
 
 /// Writes the snapshot (temp file + rename, so a crash never leaves a torn file) if anything changed.
 fn save(drive: char, sh: &RwLock<Shared>) -> bool {
     static SAVER: Mutex<()> = Mutex::new(());
     let _single_writer = SAVER.lock().unwrap();
-    let Some(path) = index_path(drive) else { return false };
+    let Some(mut path) = index_path(drive) else { return false };
     let g = sh.read().unwrap();
     if !g.dirty {
         return true;
     }
+    if g.idx.sizes.mapped_slot() == Some(false) { path = path.with_extension("alt.bin"); }
     let tmp = path.with_extension("tmp");
     let r = fs::create_dir_all(path.parent().unwrap()).and_then(|_| {
         let mut w = BufWriter::new(File::create(&tmp)?);
@@ -461,11 +493,21 @@ fn save(drive: char, sh: &RwLock<Shared>) -> bool {
         fs::rename(&tmp, &path)
     });
     let position = (g.jid, g.usn);
+    let newest = if r.is_ok() {
+        let alt = g.idx.sizes.mapped_slot() == Some(false);
+        let offset = 48 + g.idx.ents.len() * 12 + g.idx.arena.len() + 8;
+        let count = g.idx.sizes.len();
+        File::open(&path).ok().and_then(|f| snapshot_map::Snapshot::region(&f, offset, count * 24).ok())
+            .and_then(|map| sizes::Sizes::from_mapping(Arc::new(map), 0, count, alt))
+    } else { None };
     drop(g);
     match r {
         Ok(()) => {
             let mut g = sh.write().unwrap();
-            if (g.jid, g.usn) == position { g.dirty = false; }
+            if (g.jid, g.usn) == position {
+                if let Some(newest) = newest { g.idx.sizes = newest; }
+                g.dirty = false;
+            }
             true
         },
         Err(e) => {
@@ -475,7 +517,7 @@ fn save(drive: char, sh: &RwLock<Shared>) -> bool {
     }
 }
 
-const SAVE_EVERY: Duration = Duration::from_secs(600);
+const SAVE_EVERY: Duration = Duration::from_secs(if option_env!("WINRUST_QA_PIPE_SUFFIX").is_some() { 2 } else { 600 });
 
 fn full_path(idx: &Index, drive: char, mut rec: u32) -> String {
     let mut parts = Vec::new();
@@ -656,7 +698,11 @@ fn serve(drive: char, allow: Option<String>, ready: impl FnOnce(Arc<RwLock<Share
             let mut buf = [0u8; 4096];
             if let Ok(n) = f.read(&mut buf) {
                 let request = String::from_utf8_lossy(&buf[..n]);
-                let out = if let Some(path) = request.strip_prefix("dirsizes\t") {
+                let out = if request == "memstats" {
+                    let index = idx.read().unwrap();
+                    let i = &index.idx;
+                    memory_stats(i)
+                } else if let Some(path) = request.strip_prefix("dirsizes\t") {
                     idx.read().unwrap().idx.dir_sizes(drive, path)
                 } else if let Some(query)=request.strip_prefix("search\t") {
                     sizesearch::render(&idx.read().unwrap().idx,drive,query,&mut search_cache)
@@ -735,7 +781,7 @@ fn uninstall() -> Result<(), String> {
     let system = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
     let snapshots = system.join(r"System32\config\systemprofile\AppData\Local").join(scm::prefix());
     for d in 'A'..='Z' {
-        for ext in ["bin", "tmp"] {
+        for ext in ["bin", "tmp", "alt.bin", "alt.tmp"] {
             let _ = fs::remove_file(snapshots.join(format!("index-{d}.{ext}")));
         }
     }
@@ -770,6 +816,39 @@ fn serve_log(drive: char) {
     eprintln!("[{t}] serve {drive}: start"); // unix seconds, like the launcher's install.log
 }
 
+fn memory_stats(i: &Index) -> String {
+    let (parents, parent_capacity, child_capacity) = i.children.capacities();
+    let (link_capacity, link_parent_capacity, location_capacity, location_child_capacity) = i.links.capacities();
+    format!("MEMSTATS1\tlive={}\tslot_bytes={}\tsize_bytes={}\tsize_mapped_bytes={}\tsize_overlay_capacity={}\tname_bytes={}\tchild_parents={}\tchild_parent_capacity={}\tchild_id_capacity={}\tlink_capacity={}\tlink_parent_id_capacity={}\tlocation_capacity={}\tlocation_id_capacity={}\nEND\n",
+        i.live, i.ents.capacity() * size_of::<Ent>(), i.sizes.capacity_bytes(), i.sizes.mapped_bytes(), i.sizes.overlay_capacity(), i.arena.capacity(),
+        parents, parent_capacity, child_capacity, link_capacity, link_parent_capacity, location_capacity, location_child_capacity)
+}
+
+fn inspect_snapshot(args: &[String]) -> Result<(), String> {
+    let file = args.first().ok_or("usage: rs --inspect-snapshot <path> [--buffered]")?;
+    let start = Instant::now();
+    let decoded = if args.get(1).is_some_and(|mode| mode == "--buffered") {
+        Index::read_from(&fs::read(file).map_err(|e| e.to_string())?)
+    } else {
+        let file = File::open(file).map_err(|e| e.to_string())?;
+        let mapped = Arc::new(snapshot_map::Snapshot::open(&file).map_err(|e| e.to_string())?);
+        Index::decode(mapped.bytes(), Some((&file, false)))
+    };
+    let (mut index, _, _) = decoded.ok_or("invalid index snapshot")?;
+    println!("Load elapsed {:.2?}", start.elapsed());
+    print!("{}", memory_stats(&index));
+    if args.iter().any(|arg| arg == "--with-link-locations") {
+        let start = Instant::now();
+        index.rebuild_link_locations();
+        println!("After rebuilding hard-link locations ({:.2?})", start.elapsed());
+        print!("{}", memory_stats(&index));
+    }
+    if let Ok(ms) = env::var("RS_INSPECT_HOLD_MS").unwrap_or_default().parse::<u64>() {
+        thread::sleep(Duration::from_millis(ms.min(5000)));
+    }
+    Ok(())
+}
+
 fn main() {
     let mut args: Vec<String> = env::args().skip(1).collect();
     let (mut drive, mut explicit) = ('C', None);
@@ -782,13 +861,14 @@ fn main() {
     if cmd == Some("--serve") {
         serve_log(drive);
     }
-    if matches!(cmd, Some("--serve" | "--service" | "--install" | "--uninstall" | "--bench")) {
+    if matches!(cmd, Some("--serve" | "--service" | "--install" | "--uninstall" | "--bench" | "--inspect-snapshot")) {
         let allow = args.iter().position(|a| a == "--allow").and_then(|i| args.get(i + 1)).cloned();
         let r = match cmd {
             Some("--serve") => serve(drive, allow, |_| {}),
             Some("--service") => scm::run(drive, allow),
             Some("--install") => install(),
             Some("--bench") => bench(drive, &args[1..]),
+            Some("--inspect-snapshot") => inspect_snapshot(&args[1..]),
             _ => uninstall(),
         };
         if let Err(e) = r {

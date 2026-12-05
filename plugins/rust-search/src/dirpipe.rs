@@ -6,6 +6,9 @@ use winrust_common::mft::ROOT;
 pub(super) struct Children(HashMap<u32, HashSet<u32>>);
 
 impl Children {
+    pub(super) fn capacities(&self) -> (usize, usize, usize) {
+        (self.0.len(), self.0.capacity(), self.0.values().map(HashSet::capacity).sum())
+    }
     pub(super) fn insert(&mut self, parent: u32, id: u32) {
         if parent != id { self.0.entry(parent).or_default().insert(id); }
     }

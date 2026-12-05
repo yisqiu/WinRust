@@ -5,6 +5,9 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct Links(pub(super) HashMap<u32, Vec<u32>>, HashMap<u32, HashSet<u32>>);
 
 impl Links {
+    pub(super) fn capacities(&self) -> (usize, usize, usize, usize) {
+        (self.0.capacity(), self.0.values().map(Vec::capacity).sum(), self.1.capacity(), self.1.values().map(HashSet::capacity).sum())
+    }
     pub(super) fn write(&self, w: &mut impl Write) -> io::Result<()> {
         w.write_all(&(self.0.len() as u32).to_le_bytes())?;
         for (&id, parents) in &self.0 {

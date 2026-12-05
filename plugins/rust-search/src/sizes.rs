@@ -6,11 +6,26 @@ pub(super) struct Sizes {
     // Directory slots store subtree bytes/count. File slots use MAX in the
     // count column, leaving the two byte counts available for search results.
     nodes: Vec<[u64; 3]>,
+    mapped: Option<MappedSizes>,
+}
+
+struct MappedSizes {
+    snapshot: std::sync::Arc<super::snapshot_map::Snapshot>,
+    offset: usize,
+    count: usize,
+    len: usize,
+    alternative: bool,
+    updates: HashMap<usize, [u64; 3]>,
+}
+
+fn decode(bytes: &[u8]) -> [u64; 3] {
+    std::array::from_fn(|i| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap()))
 }
 
 const FILE: u64 = u64::MAX;
 
 impl Sizes {
+    pub(super) fn capacity_bytes(&self) -> usize { self.nodes.capacity() * std::mem::size_of::<[u64; 3]>() }
     pub(super) fn build(recs: &HashMap<u32, Rec>, slots: usize) -> Self {
         let mut nodes = vec![[0; 3]; slots];
         let mut pending = vec![0u32; slots];
@@ -42,56 +57,86 @@ impl Sizes {
             pending[parent as usize] -= 1;
             if pending[parent as usize] == 0 { queue.push_back(parent); }
         }
-        Self { nodes }
+        Self { nodes, mapped: None }
+    }
+
+    pub(super) fn mapped_slot(&self) -> Option<bool> { self.mapped.as_ref().map(|m| m.alternative) }
+
+    pub(super) fn mapped_bytes(&self) -> usize { self.mapped.as_ref().map_or(0, |m| m.count * 24) }
+
+    pub(super) fn overlay_capacity(&self) -> usize { self.mapped.as_ref().map_or(0, |m| m.updates.capacity()) }
+
+    pub(super) fn from_mapping(snapshot: std::sync::Arc<super::snapshot_map::Snapshot>, offset: usize, count: usize, alternative: bool) -> Option<Self> {
+        snapshot.bytes().get(offset..offset.checked_add(count.checked_mul(24)?)?)?;
+        Some(Self { nodes: Vec::new(), mapped: Some(MappedSizes {
+            snapshot, offset, count, len: count, alternative, updates: HashMap::new(),
+        }) })
+    }
+
+    pub(super) fn len(&self) -> usize { self.mapped.as_ref().map_or(self.nodes.len(), |m| m.len) }
+
+    fn at(&self, id: usize) -> Option<[u64; 3]> {
+        let Some(m) = &self.mapped else { return self.nodes.get(id).copied(); };
+        if id >= m.len { return None; }
+        if let Some(value) = m.updates.get(&id) { return Some(*value); }
+        if id >= m.count { return Some([0; 3]); }
+        let offset = m.offset + id * 24;
+        Some(decode(&m.snapshot.bytes()[offset..offset + 24]))
     }
 
     pub(super) fn is_directory(&self, id: u32) -> bool {
-        self.nodes.get(id as usize).is_some_and(|node| node[2] != FILE)
+        self.at(id as usize).is_some_and(|node| node[2] != FILE)
     }
 
     pub(super) fn usage(&self, id: u32) -> [u64; 3] {
-        let mut u = self.nodes.get(id as usize).copied().unwrap_or_default();
+        let mut u = self.at(id as usize).unwrap_or_default();
         if u[2] == FILE { u[2] = 1; }
         u
     }
 
     pub(super) fn adjust(&mut self, id: u32, usage: [u64; 3], added: bool) -> bool {
-        let Some(dst) = self.nodes.get_mut(id as usize) else { return false; };
+        let Some(mut dst) = self.at(id as usize) else { return false; };
         if dst[2] == FILE { return false; }
         for (d, n) in dst.iter_mut().zip(usage) {
             *d = if added { d.saturating_add(n) } else { d.saturating_sub(n) };
         }
+        self.set(id, dst);
         true
     }
 
     fn set(&mut self, id: u32, node: [u64; 3]) {
         let id = id as usize;
-        if id >= self.nodes.len() { self.nodes.resize(id+1, [0; 3]); }
-        self.nodes[id] = node;
+        if let Some(m) = &mut self.mapped {
+            m.len = m.len.max(id + 1);
+            m.updates.insert(id, node);
+        } else {
+            if id >= self.nodes.len() { self.nodes.resize(id + 1, [0; 3]); }
+            self.nodes[id] = node;
+        }
     }
 
     pub(super) fn set_file(&mut self, id: u32, logical: u64, disk: u64) {
         self.set(id, [logical, disk, FILE]);
     }
 
-    pub(super) fn set_directory(&mut self, id: u32) {
-        self.set(id, [0; 3]);
-    }
+    pub(super) fn set_directory(&mut self, id: u32) { self.set(id, [0; 3]); }
 
     pub(super) fn clear(&mut self, id: u32) {
-        if let Some(node) = self.nodes.get_mut(id as usize) { *node = [0; 3]; }
+        if (id as usize) < self.len() { self.set(id, [0; 3]); }
     }
 
     pub(super) fn write(&self, w: &mut impl Write) -> io::Result<()> {
-        w.write_all(&(self.nodes.len() as u64).to_le_bytes())?;
+        let len = self.len();
+        w.write_all(&(len as u64).to_le_bytes())?;
         let mut buf = [0; 24 * 256];
-        for chunk in self.nodes.chunks(256) {
-            for (record, slot) in chunk.iter().zip(buf.chunks_exact_mut(24)) {
-                for (value, cell) in record.iter().zip(slot.chunks_exact_mut(8)) {
+        for start in (0..len).step_by(256) {
+            let count = (len - start).min(256);
+            for (i, slot) in buf.chunks_exact_mut(24).take(count).enumerate() {
+                for (value, cell) in self.at(start + i).unwrap().iter().zip(slot.chunks_exact_mut(8)) {
                     cell.copy_from_slice(&value.to_le_bytes());
                 }
             }
-            w.write_all(&buf[..chunk.len() * 24])?;
+            w.write_all(&buf[..count * 24])?;
         }
         Ok(())
     }
@@ -105,7 +150,7 @@ impl Sizes {
         let nodes = b.chunks_exact(24).map(|c| {
             std::array::from_fn(|i| u64::from_le_bytes(c[8 * i..8 * i + 8].try_into().unwrap()))
         }).collect();
-        Some(Self { nodes })
+        Some(Self { nodes, mapped: None })
     }
 }
 
