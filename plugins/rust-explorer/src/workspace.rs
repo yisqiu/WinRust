@@ -158,12 +158,12 @@ pub fn redraw_pairs() {
     }
 }
 
-fn pair_labels() -> (Vec<String>, usize) {
+fn pair_labels() -> (Vec<[String; 2]>, usize) {
     let (left, active) = in_pane(0, || ST.with_borrow(|p| (p.tabs.clone(), p.active)));
     let right = in_pane(1, || ST.with_borrow(|p| p.tabs.clone()));
     (left.iter().zip(&right).map(|(l, r)| {
         let title = |path: &PathBuf| if path.as_os_str().is_empty() { "…".into() } else { label(path) };
-        format!("{}  |  {}", title(l), title(r))
+        [title(l), title(r)]
     }).collect(), active)
 }
 
@@ -174,14 +174,15 @@ unsafe extern "system" fn pairs_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
     let mut r: RECT = std::mem::zeroed();
     GetClientRect(h, &mut r);
     let (labels, active) = pair_labels();
-    let width = ui::sc(195).min((r.right - ui::sc(68)).max(ui::sc(55)));
+    let width = ui::sc(326).min((r.right - ui::sc(74)).max(ui::sc(120)));
     let visible = ((r.right - ui::sc(70)) / width.max(1)).max(1) as usize;
     let first = active.saturating_add(1).saturating_sub(visible);
     let count = labels.len().saturating_sub(first).min(visible);
     let t = ui::sc(3);
     let tab = |index: usize| RECT { left: index as i32 * width + ui::sc(4), top: t, right: (index as i32 + 1) * width, bottom: t + ui::sc(HEIGHT) };
     let plus = tab(count);
-    let more_x = plus.left + ui::sc(31);
+    let more_x = plus.left + ui::sc(34);
+    let active_pane = usize::from(with(|w| w.active_right).unwrap_or(false));
     if m == WM_NCHITTEST {
         let mut point = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
         ScreenToClient(h, &mut point);
@@ -200,14 +201,43 @@ unsafe extern "system" fn pairs_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         for index in 0..count {
             let area = tab(index);
             let on = index + first == active;
-            ui::fill(dc, area, if on { pal.active } else { pal.hover }, ui::sc(10));
-            let content = RECT { left: area.left + ui::sc(9), right: area.right - ui::sc(27), ..area };
-            ui::text(dc, &labels[index + first], content, if on { pal.text } else { pal.dim }, DT_LEFT);
-            if labels.len() > 1 {
-                ui::text(dc, "×", RECT { left: content.right, right: area.right, ..area }, pal.dim, DT_CENTER);
+            let shell = if on { pal.line } else { pal.hover };
+            ui::fill(dc, area, shell, ui::sc(9));
+            let inner = RECT { left: area.left + 1, right: area.right - 1, top: area.top + 1, bottom: area.bottom - 1 };
+            ui::fill(dc, inner, pal.bg, ui::sc(8));
+            let body_end = area.right - ui::sc(29);
+            let middle = (area.left + body_end) / 2;
+            for (pane, (l, r)) in [(area.left + ui::sc(4), middle), (middle, body_end)].into_iter().enumerate() {
+                let selected = on && pane == active_pane;
+                let cell = RECT { left: l, right: r - ui::sc(2), top: area.top + ui::sc(3), bottom: area.bottom - ui::sc(3) };
+                let gold = winrust_common::style::rgb(251, 192, 74);
+                if selected { ui::fill(dc, cell, mix(pal.bg, gold, 0.12), ui::sc(6)); }
+                let cy = (cell.top + cell.bottom) / 2;
+                let ix = cell.left + ui::sc(5);
+                ui::fill(dc, RECT { left: ix, top: cy - ui::sc(6), right: ix + ui::sc(7), bottom: cy + 1 }, gold, ui::sc(2));
+                ui::fill(dc, RECT { left: ix, top: cy - ui::sc(4), right: ix + ui::sc(15), bottom: cy + ui::sc(6) }, gold, ui::sc(2));
+                let prefix = if pane == 0 { t!("Л", "L", ja: "左", pt: "E", zh: "左") } else { t!("П", "R", ja: "右", pt: "D", zh: "右") };
+                ui::text(dc, &format!("{prefix} · {}", labels[index + first][pane]),
+                    RECT { left: cell.left + ui::sc(26), right: cell.right - ui::sc(4), ..cell },
+                    if selected { pal.text } else { pal.dim }, DT_LEFT);
             }
+            let (x, y) = (area.right - ui::sc(15), (area.top + area.bottom) / 2);
+            let pen = windows_sys::Win32::Graphics::Gdi::CreatePen(0, ui::sc(2).max(1), pal.dim);
+            let saved = SelectObject(dc, pen);
+            let a = ui::sc(4);
+            use windows_sys::Win32::Graphics::Gdi::{LineTo, MoveToEx};
+            MoveToEx(dc, x - a, y - a, ptr::null_mut());
+            LineTo(dc, x + a, y + a);
+            MoveToEx(dc, x + a, y - a, ptr::null_mut());
+            LineTo(dc, x - a, y + a);
+            SelectObject(dc, saved);
+            DeleteObject(pen);
         }
-        ui::text(dc, "+", RECT { right: more_x, ..plus }, pal.text, DT_CENTER);
+        let (x, y) = ((plus.left + more_x) / 2, (plus.top + plus.bottom) / 2);
+        let arm = ui::sc(8);
+        let stroke = ui::sc(2).max(2);
+        ui::fill(dc, RECT { left: x - arm, right: x + arm + 1, top: y - stroke / 2, bottom: y - stroke / 2 + stroke }, pal.dim, stroke);
+        ui::fill(dc, RECT { left: x - stroke / 2, right: x - stroke / 2 + stroke, top: y - arm, bottom: y + arm + 1 }, pal.dim, stroke);
         if labels.len() > count {
             ui::text(dc, "⋯", RECT { left: more_x, right: more_x + ui::sc(28), ..plus }, pal.text, DT_CENTER);
         }
@@ -223,7 +253,7 @@ unsafe extern "system" fn pairs_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
     for index in 0..count {
         let area = tab(index);
         if x >= area.left && x < area.right {
-            let close = m == WM_MBUTTONUP || (labels.len() > 1 && x >= area.right - ui::sc(26));
+            let close = m == WM_MBUTTONUP || x >= area.right - ui::sc(29);
             PostMessageW(owner, ui::WM_UI, if close { 2 } else { 1 }, (first + index) as isize);
             return 0;
         }
@@ -234,7 +264,7 @@ unsafe extern "system" fn pairs_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         } else if x < more_x + ui::sc(28) && labels.len() > count {
             let menu = CreatePopupMenu();
             for (index, name) in labels.iter().enumerate() {
-                AppendMenuW(menu, MF_STRING | if index == active { MF_CHECKED } else { 0 }, index + 1, w(name).as_ptr());
+                AppendMenuW(menu, MF_STRING | if index == active { MF_CHECKED } else { 0 }, index + 1, w(&format!("{}  |  {}", name[0], name[1])).as_ptr());
             }
             let mut cursor: POINT = std::mem::zeroed();
             GetCursorPos(&mut cursor);
@@ -675,6 +705,7 @@ pub unsafe fn layout(cw: i32, ch: i32) -> bool {
 pub unsafe fn focus_pane(h: HWND, right: bool) {
     if update(|w| std::mem::replace(&mut w.active_right, right)).is_some_and(|was| was != right) {
         InvalidateRect(h, ptr::null(), 0);
+        redraw_pairs();
         if let Some(splitters) = with(|w| w.splitters) {
             for splitter in splitters { InvalidateRect(splitter, ptr::null(), 0); }
         }
@@ -1516,7 +1547,7 @@ unsafe extern "system" fn favorite_menu_filter(code: i32, wp: WPARAM, lp: LPARAM
                         return (true, false);
                     }
                 },
-                WM_LBUTTONUP => if let Some((id, parent, origin)) = state.press.take() {
+                WM_LBUTTONUP => if let Some((id, _, origin)) = state.press.take() {
                     #[cfg(debug_assertions)] ui::name_qa("favorite-menu-up", id as usize);
                     let moved = (msg.pt.x - origin.x).abs().max((msg.pt.y - origin.y).abs()) >= ui::sc(5);
                     if state.dragging || moved {
@@ -1529,8 +1560,8 @@ unsafe extern "system" fn favorite_menu_filter(code: i32, wp: WPARAM, lp: LPARAM
                                     state.drop = Some((id, dest, neighbor.map(|s| s.id), after));
                                 }
                             } else if let Some((other, group, after)) = state.hit(msg.pt) {
-                                if other != id && group == parent {
-                                    state.drop = Some((id, parent, Some(other), after));
+                                if other != id {
+                                    state.drop = Some((id, group, Some(other), after));
                                 }
                             }
                         }

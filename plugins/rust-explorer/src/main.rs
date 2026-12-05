@@ -1328,7 +1328,11 @@ fn tab_close(h: HWND) { let a = ST.with_borrow(|st| st.active); tab_close_at(h, 
 
 fn tab_close_at(h: HWND, i: usize) {
     let (count, active) = in_pane(0, || ST.with_borrow(|st| (st.tabs.len(), st.active)));
-    if count <= 1 || i >= count { return; }
+    if i >= count { return; }
+    if count == 1 {
+        unsafe { PostMessageW(h, WM_CLOSE, 0, 0); }
+        return;
+    }
     let next = if i < active { active - 1 } else { active.min(count - 2) };
     for pane in 0..2 {
         in_pane(pane, || ST.with_borrow_mut(|st| {
