@@ -1968,6 +1968,7 @@ unsafe fn open_favorite_path(h: HWND, path: PathBuf, right: bool) {
 /// Right-click (context menu) or F2 (rename at once) on a row inside a favourites popup.
 unsafe fn favorite_popup_item(h: HWND, id: u64, rect: RECT, rename: bool) {
     let Some(entry) = with(|w| w.shortcuts.iter().find(|s| s.id == id).cloned()).flatten() else { return };
+    let key_target = user_shortcut_key(entry.id);
     let action = if rename { RENAME } else {
         let m = CreatePopupMenu();
         if entry.path.is_some() {
@@ -1980,9 +1981,11 @@ unsafe fn favorite_popup_item(h: HWND, id: u64, rect: RECT, rename: bool) {
         crate::menu::item(m, RENAME, "\u{E8AC}", "重命名 (F2)", false);
         if entry.parent != 0 { crate::menu::item(m, MOVE_FAVORITE_UP, "\u{E74A}", "移到上一级", false); }
         crate::menu::item(m, REMOVE, "\u{E74D}", "删除快捷项", false);
+        hotkey_menu(m, &key_target);
         crate::menu::track(h, m).max(0) as usize
     };
     match action {
+        HOTKEY_BASE..=HOTKEY_CLEAR => bind_hotkey(h, &key_target, action),
         RENAME => start_popup_rename(h, &entry, rect),
         OPEN_LEFT | OPEN_RIGHT => if let Some(path) = entry.path { open_favorite_path(h, path, action == OPEN_RIGHT); },
         MANAGE_FAVORITE_GROUP => {
@@ -2120,21 +2123,7 @@ unsafe fn open_shortcut(h: HWND, shelf: usize, row: usize, right: bool) {
     }
     if shelf == 0 && let Some(RailRow::Place(entry)) = with(|w| w.rail_rows.get(row).cloned()).flatten() {
         if let Some(path) = entry.path {
-            if !is_pc(&path) && !path.is_dir() { warn(h, "此目录当前不可访问"); return; }
-            if right || with(|w| w.active_right).unwrap_or(false) { open_right(h, path, false); }
-            else { load(h, path); }
-        }
-        return;
-    }
-    if let Some(entry) = shortcut(shelf, row) {
-        if let Some(path) = entry.path {
-            if path.is_dir() {
-                if right { open_right(h, path, false); } else { load(h, path); }
-            } else if path.is_file() {
-                ShellExecuteW(h, ptr::null(), w(&path.to_string_lossy()).as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL);
-            } else {
-                warn(h, "快捷项的目标已不存在");
-            }
+            open_favorite_path(h, path, right);
         } else if shelf == 1 {
             let mut point: POINT = std::mem::zeroed();
             GetCursorPos(&mut point);
@@ -2151,9 +2140,70 @@ unsafe fn open_shortcut(h: HWND, shelf: usize, row: usize, right: bool) {
     }
 }
 
+const HOTKEY_BASE: usize = 4600;
+const HOTKEY_CLEAR: usize = HOTKEY_BASE + 10;
+
+fn hotkey_pref(digit: usize) -> String { format!("shortcut-key:{digit}") }
+
+fn user_shortcut_key(id: u64) -> String { format!("shortcut:{id}") }
+
+unsafe fn hotkey_menu(parent: HMENU, target: &str) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() { return; }
+    for digit in 0..10 {
+        let bound = pref(&hotkey_pref(digit)).unwrap_or_default();
+        let suffix = if !bound.is_empty() && bound != target { " (\u{5df2}\u{5360}\u{7528})" } else { "" };
+        crate::menu::item(menu, HOTKEY_BASE + digit, "", &format!("Ctrl+Shift+{digit}{suffix}"), bound == target);
+    }
+    crate::menu::sep(menu);
+    crate::menu::item(menu, HOTKEY_CLEAR, "", "\u{6e05}\u{9664}\u{5feb}\u{6377}\u{952e}", false);
+    crate::menu::submenu(parent, "\u{E765}", "\u{8bbe}\u{7f6e}\u{5feb}\u{6377}\u{952e}", menu);
+}
+
+unsafe fn bind_hotkey(owner: HWND, target: &str, action: usize) {
+    let digit = action - HOTKEY_BASE;
+    if digit < 10 {
+        let key = hotkey_pref(digit);
+        if pref(&key).is_some_and(|v| !v.is_empty() && v != target) {
+            warn(owner, "\u{6b64}\u{5feb}\u{6377}\u{952e}\u{5df2}\u{88ab}\u{5360}\u{7528}");
+            return;
+        }
+        if !save_pref(owner, &key, target) { return; }
+    }
+    for other in 0..10 {
+        let key = hotkey_pref(other);
+        if other != digit && pref(&key).as_deref() == Some(target) { save_pref(owner, &key, ""); }
+    }
+}
+
+unsafe fn activate_hotkey(h: HWND, digit: usize) -> bool {
+    let Some(target) = pref(&hotkey_pref(digit)).filter(|v| !v.is_empty()) else { return false };
+    if target == PATH_RAIL_KEY { copy_selected_path(h); return true; }
+    let Some((rail, entry, active_right, bar)) = with(|w| {
+        let rail = w.rail_rows.iter().position(|r| rail_row_key(r).as_deref() == Some(target.as_str()));
+        let entry = target.strip_prefix("shortcut:").and_then(|v| v.parse::<u64>().ok())
+            .and_then(|id| w.shortcuts.iter().find(|s| s.id == id).cloned());
+        (rail, entry, w.active_right, w.bars[1])
+    }) else { return false };
+    if let Some(row) = rail { open_shortcut(h, 0, row, active_right); return true; }
+    let Some(entry) = entry else { return false };
+    if let Some(path) = entry.path { open_favorite_path(h, path, active_right); }
+    else if entry.shelf == 1 {
+        let mut rect: RECT = std::mem::zeroed();
+        GetWindowRect(bar, &mut rect);
+        favorite_group_menu(h, entry.id, POINT { x: rect.left, y: rect.top }, active_right);
+    } else {
+        update(|w| w.group[0] = entry.id);
+        refresh_bars();
+    }
+    true
+}
+
 unsafe fn menu_at(h: HWND, shelf: usize, row: Option<usize>, pt: POINT) {
     let valid = row.and_then(|r| shortcut(shelf, r));
     let color_key = if shelf == 0 { row.and_then(rail_color_key) } else { None };
+    let target = if shelf == 0 { color_key.as_ref().filter(|k| k.as_str() != "parent").cloned() }
+        else { valid.as_ref().map(|s| user_shortcut_key(s.id)) };
     let m = CreatePopupMenu();
     let add = |id, glyph: &'static str, s: &str| { crate::menu::item(m, id, glyph, s, false); };
     add(GROUP, "\u{E8F4}", "新建收藏目录");
@@ -2188,9 +2238,11 @@ unsafe fn menu_at(h: HWND, shelf: usize, row: Option<usize>, pt: POINT) {
         crate::menu::sep(m);
         rail_style_menu(m, color_key.as_deref().unwrap_or("default"), color_key.is_some());
     }
+    if let Some(target) = &target { hotkey_menu(m, target); }
     let _ = pt;
     let action = crate::menu::track(h, m).max(0) as usize;
     match action {
+        HOTKEY_BASE..=HOTKEY_CLEAR => if let Some(target) = &target { bind_hotkey(h, target, action); },
         GROUP => add_items(h, shelf, &[PathBuf::new()], true, None),
         UP => {
             let row = if shelf == 0 { with(|w| w.rail_rows.iter().position(|row| matches!(row, RailRow::Parent))).flatten() } else { Some(0) };
@@ -2212,7 +2264,7 @@ unsafe fn menu_at(h: HWND, shelf: usize, row: Option<usize>, pt: POINT) {
 
 unsafe fn remove(h: HWND, entry: Shortcut) {
     if entry.path.is_none() && MessageBoxW(h, w("删除这个收藏目录及其快捷项？磁盘文件不会被删除。").as_ptr(), w("收藏目录").as_ptr(), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
-    update(|w| {
+    let removed = update(|w| {
         let mut removed = vec![entry.id];
         loop {
             let extra: Vec<_> = w.shortcuts.iter().filter(|s| removed.contains(&s.parent) && !removed.contains(&s.id)).map(|s| s.id).collect();
@@ -2220,7 +2272,9 @@ unsafe fn remove(h: HWND, entry: Shortcut) {
             removed.extend(extra);
         }
         w.shortcuts.retain(|s| !removed.contains(&s.id));
+        removed
     });
+    for id in removed.unwrap_or_default() { bind_hotkey(h, &user_shortcut_key(id), HOTKEY_CLEAR); }
     save(h);
     refresh_bars();
 }
@@ -2242,8 +2296,10 @@ unsafe extern "system" fn caption_mouse(h: HWND, m: u32, wp: WPARAM, lp: LPARAM,
         let owner = GetParent(h);
         let menu = CreatePopupMenu();
         rail_style_menu(menu, PATH_RAIL_KEY, true);
+        hotkey_menu(menu, PATH_RAIL_KEY);
         let action = crate::menu::track(owner, menu).max(0) as usize;
-        apply_rail_style(owner, PATH_RAIL_KEY, action);
+        if (HOTKEY_BASE..=HOTKEY_CLEAR).contains(&action) { bind_hotkey(owner, PATH_RAIL_KEY, action); }
+        else { apply_rail_style(owner, PATH_RAIL_KEY, action); }
         return 0;
     }
     match m {
@@ -2558,6 +2614,11 @@ pub unsafe fn add_drop(h: HWND, shelf: usize, dirs: &[PathBuf], x: i32, y: i32) 
 pub unsafe fn key(h: HWND, control: HWND, key: usize, repeated: bool) -> bool {
     let Some((right, address, rail, right_chrome, active_right)) =
         with(|w| (w.right, w.address, w.bars[0], w.chrome, w.active_right)) else { return false };
+    if (0x30..=0x39).contains(&key) && GetKeyState(0x11) < 0 && GetKeyState(0x10) < 0 && GetKeyState(0x12) >= 0 {
+        let digit = key - 0x30;
+        if repeated { return pref(&hotkey_pref(digit)).is_some_and(|v| !v.is_empty()); }
+        if activate_hotkey(h, digit) { return true; }
+    }
     if key == 27 && cancel_search(h) { return true; }
     if key == 0x46 && GetKeyState(0x11) < 0 {
         if repeated || cancel_search(h) { return true; }
