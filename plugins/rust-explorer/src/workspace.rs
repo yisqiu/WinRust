@@ -16,6 +16,7 @@ const RIGHT_GO: usize = 4108;
 const RIGHT_UP: usize = 4109;
 const REFRESH: usize = 4110;
 const CAPTION_FIRST: usize = 4191;
+const COPY_PATH: usize = 4194;
 
 #[derive(Clone)]
 struct Shortcut {
@@ -48,6 +49,7 @@ struct Workspace {
     chrome: HWND,
     pairs: HWND,
     caption_buttons: [HWND; 3],
+    copy_path: HWND,
     bars: [HWND; 2],
     favorites: Vec<RECT>,
     favorite_scroll: i32,
@@ -553,9 +555,10 @@ pub unsafe fn init(h: HWND) {
         SetWindowLongPtrW(button, GWLP_ID, (CAPTION_FIRST + i) as isize);
         SetWindowSubclass(button, Some(caption_mouse), 9, 0); // hover highlight, like the system caption buttons
     }
+    let copy_path = child(h, "BUTTON", "路径", BS_OWNERDRAW as u32 | WS_TABSTOP, COPY_PATH);
     let left_share = pref("pane-share").and_then(|s| s.parse::<i32>().ok()).unwrap_or(500).clamp(0, 1000);
     WORK.set(Some(Workspace {
-        right, address, chrome, pairs, caption_buttons, bars: [middle, bottom],
+        right, address, chrome, pairs, caption_buttons, copy_path, bars: [middle, bottom],
         favorites: Vec::new(), favorite_scroll: 0, favorite_max_scroll: 0, favorite_press: None, favorite_marker: None, favorite_target: None, favorite_edit: None,
         shortcuts: Vec::new(), group: [0; 2], visible: Default::default(), drag: None, active_right: false, search: None, frames: Default::default(), splitters, hover_splitter: ptr::null_mut(), width_dip, left_share, rail_text, rail_icon, rail_rows: Vec::new(), rail_hot: None, rail_colors, drives: Vec::new(), visits: Vec::new(), resizing: None,
     }));
@@ -587,8 +590,8 @@ pub unsafe fn hydrate() {
 }
 
 pub unsafe fn layout(cw: i32, ch: i32) -> bool {
-    let Some((right, chrome, pairs, caption_buttons, bars, splitters, width, share, search)) =
-        with(|w| (w.right, w.chrome, w.pairs, w.caption_buttons, w.bars, w.splitters, w.width_dip, w.left_share, w.search.as_ref().map(|s| s.pane))) else { return false };
+    let Some((right, chrome, pairs, caption_buttons, copy_path, bars, splitters, width, share, search)) =
+        with(|w| (w.right, w.chrome, w.pairs, w.caption_buttons, w.copy_path, w.bars, w.splitters, w.width_dip, w.left_share, w.search.as_ref().map(|s| s.pane))) else { return false };
     let middle = ui::sc(width).min(cw / 3);
     let available = (cw - middle).max(0);
     let min = ui::sc(155).min(available / 2);
@@ -625,11 +628,11 @@ pub unsafe fn layout(cw: i32, ch: i32) -> bool {
     let rail_top = top + inset;
     let grip = ui::sc(6);
     let hidden = match search {
-        Some(0) => [chrome, right, bars[0], splitters[0], splitters[1]],
-        Some(_) => [left_chrome, left_list, bars[0], splitters[0], splitters[1]],
-        None => [ptr::null_mut(); 5],
+        Some(0) => [chrome, right, bars[0], splitters[0], splitters[1], copy_path],
+        Some(_) => [left_chrome, left_list, bars[0], splitters[0], splitters[1], copy_path],
+        None => [ptr::null_mut(); 6],
     };
-    let search_controls = [left_chrome, left_list, chrome, right, bars[0], splitters[0], splitters[1]];
+    let search_controls = [left_chrome, left_list, chrome, right, bars[0], splitters[0], splitters[1], copy_path];
     let mut positions = Vec::with_capacity(13);
     let mut place = |h: HWND, x, y, width: i32, height: i32| {
         if h.is_null() { return; }
@@ -658,7 +661,10 @@ pub unsafe fn layout(cw: i32, ch: i32) -> bool {
     }
     place(chrome, r.left + inset, r.top + inset, r.right - r.left - 2 * inset, list_top);
     place(right, r.left + inset, r.top + inset + list_top, r.right - r.left - 2 * inset, r.bottom - r.top - 2 * inset - list_top);
-    place(bars[0], left + grip, rail_top, middle - 2 * grip, split - rail_top);
+    let path_h = ui::sc(26).min((split - rail_top).max(0));
+    let path_top = split - path_h;
+    place(bars[0], left + grip, rail_top, middle - 2 * grip, path_top - rail_top);
+    place(copy_path, left + grip, path_top, middle - 2 * grip, path_h);
     for (grip_hwnd, px) in splitters.into_iter().zip([left, x - grip]) {
         place(grip_hwnd, px, top + ui::sc(10), grip, split - top - margin - ui::sc(20));
     }
@@ -2114,8 +2120,69 @@ unsafe extern "system" fn caption_mouse(h: HWND, m: u32, wp: WPARAM, lp: LPARAM,
     DefSubclassProc(h, m, wp, lp)
 }
 
+unsafe fn copy_selected_path(owner: HWND) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::{
+        Foundation::{GlobalFree, HANDLE, HWND as WinHwnd},
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Ole::CF_UNICODETEXT,
+        },
+    };
+    let pane = usize::from(with(|w| w.active_right).unwrap_or(false));
+    let (list, _, paths) = in_pane(pane, selected);
+    if paths.is_empty() { return; }
+    let mut text = Vec::new();
+    for (i, path) in paths.iter().enumerate() {
+        if i != 0 { text.extend([13, 10]); }
+        text.extend(path.as_os_str().encode_wide());
+    }
+    text.push(0);
+    let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, text.len() * size_of::<u16>()) else { return; };
+    let data = GlobalLock(memory).cast::<u16>();
+    let copied = if data.is_null() {
+        false
+    } else {
+        ptr::copy_nonoverlapping(text.as_ptr(), data, text.len());
+        let _ = GlobalUnlock(memory);
+        let opened = (0..4).any(|attempt| {
+            if attempt != 0 { std::thread::sleep(std::time::Duration::from_millis(8)); }
+            OpenClipboard(Some(WinHwnd(owner))).is_ok()
+        });
+        if opened {
+            let ok = EmptyClipboard().is_ok()
+                && SetClipboardData(CF_UNICODETEXT.0.into(), Some(HANDLE(memory.0))).is_ok();
+            let _ = CloseClipboard();
+            ok
+        } else { false }
+    };
+    if !copied {
+        let _ = GlobalFree(Some(memory));
+        warn(owner, "剪贴板暂时不可用，请重试。");
+    }
+    SetFocus(list);
+}
+
 pub unsafe fn draw_caption_button(owner: HWND, lp: LPARAM) -> bool {
     let item = &*(lp as *const DRAWITEMSTRUCT);
+    if item.CtlID as usize == COPY_PATH {
+        let pal = ui::pal();
+        let mut r = item.rcItem;
+        ui::fill(item.hDC, r, pal.bg, 0);
+        r.top += ui::sc(2);
+        r.bottom -= ui::sc(2);
+        let bg = if item.itemState & ODS_SELECTED as u32 != 0 { pal.active } else { pal.hover };
+        ui::fill(item.hDC, r, bg, ui::sc(6));
+        let narrow = r.right - r.left < ui::sc(26);
+        let font = ui::font(if narrow { 9 } else { 11 }, 400, ui::ui_face());
+        let old = SelectObject(item.hDC, font as _);
+        SetBkMode(item.hDC, TRANSPARENT as i32);
+        ui::text(item.hDC, if narrow { "⧉" } else { "路径" }, r, pal.text, DT_CENTER);
+        SelectObject(item.hDC, old);
+        DeleteObject(font as _);
+        return true;
+    }
     let i = (item.CtlID as usize).wrapping_sub(CAPTION_FIRST);
     if i >= 3 { return false; }
     let pal = ui::pal();
@@ -2158,6 +2225,7 @@ pub unsafe fn command(h: HWND, id: usize) -> bool {
     }
     match id {
         RIGHT_GO | RIGHT_UP | REFRESH => right_action(h, id),
+        COPY_PATH => copy_selected_path(h),
         4160..=4161 => {
             let icon = if id == 4160 { 16 } else { 32 };
             if save_pref(h, "rail-icon.txt", &icon.to_string()) {
