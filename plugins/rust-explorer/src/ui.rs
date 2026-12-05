@@ -366,7 +366,8 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                     regions.remove(&i);
                 }
             });
-            let reveal = clipped && NAMEHOVER.with(|hover| hover[PANE.get()].get().is_some());
+            let reveal = clipped && NAMEHOVER.with(|hover| hover[PANE.get()].get().is_some())
+                && WRAPPED_NAMES.get().0 != list;
             if reveal {
                 show_row_name_tail(list, i, shown, content, cr.right, content.left + measure.right, f_name as HFONT, pal().text, listbg());
             }
@@ -545,7 +546,81 @@ thread_local! {
     static NAME_TAILS: std::cell::RefCell<HashMap<(isize, usize), (HWND, NameTail)>> = Default::default();
 }
 
+thread_local! {
+    static WRAPPED_NAMES: Cell<(HWND, HWND)> = const { Cell::new((ptr::null_mut(), ptr::null_mut())) };
+}
+
+unsafe extern "system" fn wrapped_names_sub(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    if msg == WM_NCHITTEST { return HTTRANSPARENT as LRESULT; }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+unsafe fn wrapped_names(list: HWND, pane: usize, hover: usize) {
+    #[cfg(debug_assertions)]
+    name_qa("wrap-start", hover);
+    let parent = GetAncestor(list, GA_ROOT);
+    let mut client: RECT = std::mem::zeroed();
+    let mut viewport: RECT = std::mem::zeroed();
+    if GetClientRect(parent, &mut client) == 0 || GetClientRect(list, &mut viewport) == 0 { return; }
+    let mut origin = POINT { x: 0, y: 0 };
+    let mut edge = POINT { x: client.right, y: client.bottom };
+    ClientToScreen(parent, &mut origin);
+    ClientToScreen(parent, &mut edge);
+    let mut list_origin = POINT { x: 0, y: 0 };
+    ClientToScreen(list, &mut list_origin);
+    let mut visible = NAME_REGIONS.with_borrow(|regions| regions[pane].iter()
+        .filter(|(_, r)| r.bottom > 0 && r.top < viewport.bottom)
+        .map(|(&row, &rect)| (row, rect)).collect::<Vec<_>>());
+    visible.sort_unstable_by_key(|(row, _)| *row);
+    let Some((_, anchor)) = visible.iter().find(|(row, _)| *row == hover).copied() else { return };
+    let dc = GetDC(list);
+    if dc.is_null() { return; }
+    let font = FONTS.get().0 as HFONT;
+    let old = SelectObject(dc, font);
+    let (overflow, names) = in_pane(pane, || ST.with_borrow(|st| {
+        let mut overflow = false;
+        let names = visible.iter().filter_map(|&(row, rect)| {
+            let name = list_filename(&st.rows.get(row)?.name);
+            let mut extent: RECT = std::mem::zeroed();
+            DrawTextW(dc, w(name).as_ptr(), -1, &mut extent, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            overflow |= list_origin.x + rect.left + extent.right > edge.x;
+            Some(name)
+        }).collect::<Vec<_>>().join("\r\n");
+        (overflow, names)
+    }));
+    SelectObject(dc, old);
+    ReleaseDC(list, dc);
+    if !overflow { return; }
+    #[cfg(debug_assertions)]
+    name_qa("wrap-overflow", names.len());
+    let pad = sc(8).max(1);
+    let width = (edge.x - origin.x - 2 * pad).min(sc(690));
+    let above = list_origin.y + anchor.top - origin.y - 2 * pad;
+    let below = edge.y - list_origin.y - anchor.bottom - 2 * pad;
+    let height = above.max(below).min(sc(320));
+    if width < sc(70) || height < sc(28) { return; }
+    let x = (list_origin.x + anchor.left).clamp(origin.x + pad, edge.x - width - pad);
+    let y = if below >= above { list_origin.y + anchor.bottom + pad } else { list_origin.y + anchor.top - pad - height };
+    hide_name_tail(list);
+    let popup = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w("EDIT").as_ptr(), w(&names).as_ptr(),
+        WS_POPUP | WS_BORDER | WS_VSCROLL | ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32,
+        x, y, width, height, parent, ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null());
+    if popup.is_null() { return; }
+    put(popup, WM_SETFONT, font as usize, 0);
+    put(popup, EM_SETMARGINS, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, (pad | (pad << 16)) as isize);
+    SetWindowSubclass(popup, Some(wrapped_names_sub), 6, 0);
+    WRAPPED_NAMES.set((list, popup));
+    #[cfg(debug_assertions)]
+    name_qa("wrap-show", hover);
+    ShowWindow(popup, SW_SHOWNOACTIVATE);
+}
+
 pub(crate) unsafe fn hide_name_tail(list: HWND) {
+    let (owner, popup) = WRAPPED_NAMES.get();
+    if owner == list {
+        WRAPPED_NAMES.set((ptr::null_mut(), ptr::null_mut()));
+        DestroyWindow(popup);
+    }
     let removed = NAME_TAILS.with_borrow_mut(|tails| {
         let keys: Vec<_> = tails.keys().filter(|(owner, _)| *owner == list as isize).copied().collect();
         keys.into_iter().filter_map(|key| tails.remove(&key).map(|(hwnd, _)| hwnd)).collect::<Vec<_>>()
@@ -749,6 +824,8 @@ unsafe fn hits_row_whitespace(list: HWND, pane: usize, lp: LPARAM) -> bool {
 /// Column header, drawn by hand: bar colour, white / dim title, a sort arrow on the sorted column. The header reports its
 /// custom draw to its parent, the list, so the hook sits on the list.
 unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    #[cfg(debug_assertions)]
+    if m == WM_MOUSELEAVE && wp == 0 && std::env::var_os("WINRUST_NAME_QA_DIRECT").is_some() { return 0; }
     if matches!(m, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && !desk()
         && put(h, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize
         && let Some(pane) = pane_for_list(h)
@@ -777,8 +854,9 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         let previous = NAMEHOVER.with(|hover| hover[pane].replace(hint));
         let old = ROWHOT.with(|r| r[pane].replace(i));
         let reveal_changed = previous.is_some() != hint.is_some();
-        if reveal_changed {
-            if hint.is_none() { hide_name_tail(h); }
+        if reveal_changed || (previous != hint && WRAPPED_NAMES.get().0 == h) {
+            hide_name_tail(h);
+            if let Some(row) = hint { wrapped_names(h, pane, row); }
             InvalidateRect(h, ptr::null(), 0);
         }
         if old != i {
@@ -786,7 +864,9 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
             redraw_row(h, i);
             if old < 0 && i >= 0 {
                 let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
-                TrackMouseEvent(&mut tme);
+                if !(cfg!(debug_assertions) && std::env::var_os("WINRUST_NAME_QA_DIRECT").is_some()) {
+                    TrackMouseEvent(&mut tme);
+                }
             }
         }
         if reveal_changed {
@@ -799,8 +879,15 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                 if result >= 0 { name_qa("dwm-frame-file", i as usize); }
             }
         }
+    } else if m == WM_MOUSEWHEEL && WRAPPED_NAMES.get().0 == h {
+        let (_, popup) = WRAPPED_NAMES.get();
+        let delta = (wp >> 16) as i16;
+        put(popup, EM_LINESCROLL, 0, (-i32::from(delta.signum()) * 3) as isize);
+        return 0;
     } else if matches!(m, WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_HSCROLL | WM_VSCROLL | LVM_SETITEMCOUNT |
         LVM_SETVIEW | LVM_SETCOLUMNWIDTH | WM_SIZE | WM_KILLFOCUS | WM_NCDESTROY) {
+        #[cfg(debug_assertions)]
+        if WRAPPED_NAMES.get().0 == h { name_qa("wrap-close-message", m as usize); }
         hide_name_tail(h);
         let pane = usize::from(workspace::is_right(h));
         if NAMEHOVER.with(|hover| hover[pane].replace(None).is_some()) { InvalidateRect(h, ptr::null(), 0); }
