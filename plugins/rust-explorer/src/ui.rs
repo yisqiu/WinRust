@@ -974,7 +974,7 @@ const TOOLBAR_MENU_BASE: usize = 4250;
 
 thread_local! {
     static TOOLBAR_MASK: Cell<u8> = Cell::new(workspace::pref("toolbar-buttons.txt")
-        .and_then(|s| s.trim().parse().ok()).unwrap_or(0));
+        .and_then(|s| s.trim().parse().ok()).unwrap_or(1));
 }
 
 unsafe fn toolbar_menu(chrome: HWND) {
@@ -1027,12 +1027,14 @@ fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r
 
 fn layout(cw: i32, filtering: bool, full_search: bool) -> Layout {
     let (by0, by1, bs) = (sc(5), sc(33), sc(28));
-    let up = rc(sc(12), by0, sc(12) + bs, by1);
     let hidden = rc(0, 0, 0, 0);
+    let mask = TOOLBAR_MASK.get();
+    let back = if mask & 1 != 0 { rc(sc(12), by0, sc(12) + bs, by1) } else { hidden };
+    let up_x = if back.right > back.left { back.right + sc(4) } else { sc(12) };
+    let up = rc(up_x, by0, up_x + bs, by1);
     let mut tools = [hidden; TOOLBAR_ITEMS.len()];
     let mut pos = cw - sc(12);
-    let mask = TOOLBAR_MASK.get();
-    for i in (0..tools.len()).rev() {
+    for i in (1..tools.len()).rev() {
         if mask & (1 << i) != 0 {
             tools[i] = rc(pos - bs, by0, pos, by1);
             pos -= bs + sc(4);
@@ -1051,7 +1053,7 @@ fn layout(cw: i32, filtering: bool, full_search: bool) -> Layout {
         result
     } else { hidden };
     let pill = rc(up.right + sc(7), by0, pos.max(up.right + sc(7)), by1);
-    let [back, fwd, reload, search, view, more] = tools;
+    let [_, fwd, reload, search, view, more] = tools;
     Layout { back, fwd, up, reload, pill, find, cancel_search, search, view, more, cmds: Vec::new() }
 }
 
