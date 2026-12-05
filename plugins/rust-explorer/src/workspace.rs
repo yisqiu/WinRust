@@ -7,6 +7,8 @@ use winrust_common::style::mix;
 const GROUP: usize = 4102;
 const UP: usize = 4103;
 const RENAME: usize = 4104;
+const MANAGE_FAVORITE_GROUP: usize = 4111;
+const MOVE_FAVORITE_UP: usize = 4112;
 const REMOVE: usize = 4105;
 const OPEN_LEFT: usize = 4106;
 const OPEN_RIGHT: usize = 4107;
@@ -886,6 +888,27 @@ fn favorite_hit(x: i32, y: i32) -> Option<usize> {
     }).flatten()
 }
 
+fn favorite_insert(rects: &[RECT], x: i32, y: i32) -> (Option<usize>, bool) {
+    if rects.is_empty() || rects.iter().all(|r| y >= r.bottom) { return (None, true); }
+    let top = rects.iter().rfind(|r| r.top <= y).unwrap_or(&rects[0]).top;
+    let mut last = None;
+    for (i, r) in rects.iter().enumerate().filter(|(_, r)| r.top == top) {
+        if x < (r.left + r.right) / 2 { return (Some(i), false); }
+        last = Some(i);
+    }
+    (last, true)
+}
+
+unsafe fn invalidate_favorite(h: HWND, row: usize) {
+    if let Some(Some(rect)) = with(|w| w.favorites.get(row).copied().map(|mut r| {
+        r.top -= w.favorite_scroll;
+        r.bottom -= w.favorite_scroll;
+        r
+    })) {
+        InvalidateRect(h, &rect, 0);
+    }
+}
+
 unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let owner = GetParent(h);
     let x = lp as i16 as i32;
@@ -893,17 +916,24 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
     match msg {
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let dc = BeginPaint(h, &mut ps);
+            use windows_sys::Win32::Graphics::Gdi::{BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, SRCCOPY};
+            let screen = BeginPaint(h, &mut ps);
+            #[cfg(debug_assertions)] ui::name_qa("favorite-paint", 0);
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(h, &mut cr);
-            ui::fill(dc, cr, ui::pal().bg, 0);
+            let buffer = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, cr.right.max(1), cr.bottom.max(1));
+            let buffered = !buffer.is_null() && !bitmap.is_null();
+            let previous = if buffered { SelectObject(buffer, bitmap) } else { ptr::null_mut() };
+            let dc = if buffered { buffer } else { screen };
+            ui::fill(dc, ps.rcPaint, ui::pal().bg, 0);
             let font = ui::font(12, 400, ui::ui_face());
             let old = SelectObject(dc, font as _);
             if let Some((rects, scroll, pressed)) = with(|w| (w.favorites.clone(), w.favorite_scroll, w.favorite_press)) {
                 for (i, mut r) in rects.into_iter().enumerate() {
                     r.top -= scroll;
                     r.bottom -= scroll;
-                    if r.bottom < 0 || r.top >= cr.bottom { continue; }
+                    if r.bottom <= ps.rcPaint.top || r.top >= ps.rcPaint.bottom || r.right <= ps.rcPaint.left || r.left >= ps.rcPaint.right { continue; }
                     let entry = shortcut(1, i);
                     let editing = entry.as_ref().is_some_and(|s| with(|w| matches!(
                         w.favorite_edit.as_ref(), Some((_, RenameTarget::Shortcut(id))) if *id == s.id
@@ -917,6 +947,13 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             SelectObject(dc, old);
             DeleteObject(font as _);
+            if buffered {
+                let r = ps.rcPaint;
+                BitBlt(screen, r.left, r.top, r.right - r.left, r.bottom - r.top, buffer, r.left, r.top, SRCCOPY);
+                SelectObject(buffer, previous);
+            }
+            if !bitmap.is_null() { DeleteObject(bitmap); }
+            if !buffer.is_null() { DeleteDC(buffer); }
             EndPaint(h, &ps);
             0
         }
@@ -927,7 +964,7 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 SetFocus(h);
                 SetCapture(h);
                 update(|w| w.favorite_press = Some((row, POINT { x, y })));
-                InvalidateRect(h, ptr::null(), 0);
+                invalidate_favorite(h, row);
             }
             0
         }
@@ -942,13 +979,14 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     ClientToScreen(h, &mut pt);
                     reorder_at(owner, 1, row, pt);
                 }
-                InvalidateRect(h, ptr::null(), 0);
+                invalidate_favorite(h, row);
             }
             0
         }
         WM_CAPTURECHANGED => {
-            update(|w| w.favorite_press = None);
-            InvalidateRect(h, ptr::null(), 0);
+            if let Some(Some((row, _))) = update(|w| w.favorite_press.take()) {
+                invalidate_favorite(h, row);
+            }
             0
         }
         WM_RBUTTONUP => {
@@ -962,8 +1000,10 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_MOUSEWHEEL => {
             end_inline_favorite_rename(owner, h);
             let dy = (wp >> 16) as i16 as i32;
-            update(|w| w.favorite_scroll = (w.favorite_scroll - dy.signum() * ui::sc(33)).clamp(0, w.favorite_max_scroll));
-            InvalidateRect(h, ptr::null(), 0);
+            if update(|w| {
+                let next = (w.favorite_scroll - dy.signum() * ui::sc(33)).clamp(0, w.favorite_max_scroll);
+                std::mem::replace(&mut w.favorite_scroll, next) != next
+            }) == Some(true) { InvalidateRect(h, ptr::null(), 0); }
             0
         }
         WM_CTLCOLOREDIT => {
@@ -1322,6 +1362,7 @@ unsafe fn refresh_bars() {
     }) else { return };
     refresh_rail();
     relayout(GetParent(list));
+    if let Some(bar) = with(|w| w.bars[1]) { InvalidateRect(bar, ptr::null(), 0); }
 }
 
 fn shortcut(shelf: usize, row: usize) -> Option<Shortcut> {
@@ -1450,6 +1491,12 @@ unsafe fn menu_at(h: HWND, shelf: usize, row: Option<usize>, pt: POINT) {
         add(OPEN_LEFT, "在左栏打开");
         add(OPEN_RIGHT, "在右栏打开");
         add(REMOVE, "删除快捷项");
+        if shelf == 1 && valid.as_ref().is_some_and(|s| s.path.is_none()) {
+            add(MANAGE_FAVORITE_GROUP, "管理此收藏组");
+        }
+        if shelf == 1 && valid.as_ref().is_some_and(|s| s.parent != 0) {
+            add(MOVE_FAVORITE_UP, "移到上一级");
+        }
     }
     if row.is_some_and(|row| rename_target(shelf, row).is_some()) {
         add(RENAME, "重命名");
@@ -1484,6 +1531,11 @@ unsafe fn menu_at(h: HWND, shelf: usize, row: Option<usize>, pt: POINT) {
         OPEN_LEFT | OPEN_RIGHT => if let Some(row) = row { open_shortcut(h, shelf, row, action == OPEN_RIGHT); },
         RENAME => if let Some(row) = row { start_shortcut_rename(h, shelf, row); },
         REMOVE => if let Some(entry) = valid { remove(h, entry); },
+        MANAGE_FAVORITE_GROUP => if let Some(entry) = valid {
+            update(|w| w.group[1] = entry.id);
+            refresh_bars();
+        },
+        MOVE_FAVORITE_UP => if let Some(entry) = valid { move_favorite_up(h, &entry); },
         4150..=4152 | 4160..=4161 => { command(h, action); },
         4170..=4176 => if let Some(key) = color_key { set_rail_color(h, key, action - 4170); },
         _ => {}
@@ -1647,9 +1699,7 @@ unsafe fn hit_shelf(target: HWND, shelf: usize, screen: POINT) -> (Option<usize>
     let mut pt = screen;
     ScreenToClient(target, &mut pt);
     if shelf == 1 {
-        let row = favorite_hit(pt.x, pt.y);
-        let after = with(|w| row.and_then(|i| w.favorites.get(i)).is_some_and(|r| pt.x > (r.left + r.right) / 2)).unwrap_or(false);
-        return (row, after);
+        return with(|w| favorite_insert(&w.favorites, pt.x, pt.y + w.favorite_scroll)).unwrap_or((None, true));
     }
     let mut hit: LVHITTESTINFO = std::mem::zeroed();
     hit.pt = pt;
@@ -1668,44 +1718,44 @@ unsafe fn reorder_at(h: HWND, shelf: usize, row: usize, pt: POINT) {
         if let Some(path) = entry.path { add_items(h, dest, &[path], false, None); }
         return;
     }
-    let (row, after) = hit_shelf(target, shelf, pt);
-    let target_entry = row.and_then(|row| shortcut(shelf, row));
-    if target_entry.as_ref().is_some_and(|s| s.id == entry.id) { return; }
-    if shelf == 1 && let (Some(target_item), Some(row)) = (&target_entry, row) {
+    if shelf == 1 && entry.parent != 0 {
         let mut local = pt;
         ScreenToClient(target, &mut local);
-        let center_drop = with(|w| w.favorites.get(row).is_some_and(|r| {
-            let inset = (r.right - r.left) / 5;
-            (r.left + inset..r.right - inset).contains(&local.x)
-        })).unwrap_or(false);
-        if center_drop && entry.folder_icon && target_item.folder_icon {
-            update(|w| {
-                let Some(pos) = w.shortcuts.iter().position(|s| s.id == target_item.id) else { return };
-                let group = if target_item.path.is_none() { target_item.id } else {
-                    let id = w.shortcuts.iter().map(|s| s.id).max().unwrap_or(0) + 1;
-                    w.shortcuts[pos].parent = id;
-                    w.shortcuts.insert(pos, Shortcut {
-                        id, parent: target_item.parent, shelf: 1, label: target_item.label.clone(),
-                        path: None, folder_icon: true,
-                    });
-                    id
-                };
-                if let Some(source) = w.shortcuts.iter_mut().find(|s| s.id == entry.id) { source.parent = group; }
-            });
-            save(h);
-            refresh_bars();
+        if favorite_hit(local.x, local.y) == Some(0) {
+            move_favorite_up(h, &entry);
             return;
         }
     }
+    let (row, after) = hit_shelf(target, shelf, pt);
+    let target_entry = row.and_then(|row| shortcut(shelf, row)).or_else(|| {
+        (shelf == 1 && row == Some(0)).then(|| shortcut(shelf, 1)).flatten()
+    });
+    if target_entry.as_ref().is_some_and(|s| s.id == entry.id) { return; }
     update(|w| {
         if let Some(old) = w.shortcuts.iter().position(|s| s.id == entry.id) {
             let item = w.shortcuts.remove(old);
-            let new = target_entry.as_ref().and_then(|s| w.shortcuts.iter().position(|p| p.id == s.id)).map(|i| i + usize::from(after)).unwrap_or(w.shortcuts.len());
+            let new = target_entry.as_ref().and_then(|s| w.shortcuts.iter().position(|p| p.id == s.id)).map(|i| i + usize::from(after && !(shelf == 1 && row == Some(0) && entry.parent != 0))).unwrap_or(w.shortcuts.len());
             w.shortcuts.insert(new, item);
         }
     });
     save(h);
     refresh_bars();
+}
+
+unsafe fn move_favorite_up(h: HWND, entry: &Shortcut) {
+    if entry.parent == 0 { return; }
+    if update(|w| {
+        let Some(parent) = w.shortcuts.iter().find(|s| s.id == entry.parent).map(|s| s.parent) else { return false };
+        let Some(i) = w.shortcuts.iter().position(|s| s.id == entry.id) else { return false };
+        let mut moved = w.shortcuts.remove(i);
+        moved.parent = parent;
+        let dest = w.shortcuts.iter().position(|s| s.id == entry.parent).map_or(w.shortcuts.len(), |i| i + 1);
+        w.shortcuts.insert(dest, moved);
+        true
+    }) == Some(true) {
+        save(h);
+        refresh_bars();
+    }
 }
 
 pub fn cancel_drag() { update(|w| w.drag = None); }
@@ -1716,7 +1766,13 @@ pub fn is_right(list: HWND) -> bool { with(|w| w.right == list).unwrap_or(false)
 
 pub unsafe fn add_drop(h: HWND, shelf: usize, dirs: &[PathBuf], x: i32, y: i32) {
     let Some(list) = with(|w| w.bars[shelf]) else { return };
-    let (row, _) = hit_shelf(list, shelf, POINT { x, y });
+    let row = if shelf == 1 {
+        let mut local = POINT { x, y };
+        ScreenToClient(list, &mut local);
+        favorite_hit(local.x, local.y)
+    } else {
+        hit_shelf(list, shelf, POINT { x, y }).0
+    };
     let parent = row.and_then(|row| shortcut(shelf, row)).filter(|s| s.path.is_none()).map(|s| s.id);
     if !dirs.is_empty() { add_items(h, shelf, dirs, false, parent); }
 }
@@ -1819,4 +1875,17 @@ mod tests {
         assert_eq!(coords, [(0, 5, 55, 33), (60, 5, 120, 52), (0, 57, 30, 85), (35, 57, 115, 85)]);
         assert_eq!(height, 90);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn favorite_insert_accepts_centers_gaps_and_wrapped_rows() {
+    let chip = |left, top| RECT { left, top, right: left + 50, bottom: top + 25 };
+    let rects = [chip(0, 5), chip(55, 5), chip(0, 35), chip(55, 35)];
+    assert_eq!(favorite_insert(&rects, 20, 15), (Some(0), false));
+    assert_eq!(favorite_insert(&rects, 52, 15), (Some(1), false));
+    assert_eq!(favorite_insert(&rects, 500, 31), (Some(1), true));
+    assert_eq!(favorite_insert(&rects, 2, 40), (Some(2), false));
+    assert_eq!(favorite_insert(&rects, 90, 40), (Some(3), true));
+    assert_eq!(favorite_insert(&rects, 2, 65), (None, true));
 }
