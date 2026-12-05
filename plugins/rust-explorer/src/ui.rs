@@ -48,6 +48,7 @@ const UP: i32 = 3;
 const RELOAD: i32 = 4;
 const SEARCH: i32 = 5;
 const VIEW: i32 = 6;
+const CANCEL_SEARCH: i32 = 7;
 const MORE: i32 = 8; // the folder menu
 const CMD: i32 = 10; // + 0..5: cut, copy, paste, rename, delete (Windows 11 command buttons)
 const CMD_GLYPHS: [&str; 5] = ["\u{E8C6}", "\u{E8C8}", "\u{E77F}", "\u{E8AC}", "\u{E74D}"];
@@ -896,11 +897,11 @@ unsafe fn toolbar_menu(chrome: HWND) {
     }
 }
 
-struct Layout { back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, find: RECT, search: RECT, view: RECT, more: RECT, cmds: Vec<RECT> }
+struct Layout { back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, find: RECT, cancel_search: RECT, search: RECT, view: RECT, more: RECT, cmds: Vec<RECT> }
 
 fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 
-fn layout(cw: i32, filtering: bool) -> Layout {
+fn layout(cw: i32, filtering: bool, full_search: bool) -> Layout {
     let (by0, by1, bs) = (sc(5), sc(33), sc(28));
     let up = rc(sc(12), by0, sc(12) + bs, by1);
     let hidden = rc(0, 0, 0, 0);
@@ -913,6 +914,11 @@ fn layout(cw: i32, filtering: bool) -> Layout {
             pos -= bs + sc(4);
         }
     }
+    let cancel_search = if full_search {
+        let button = rc(pos - sc(88), by0, pos, by1);
+        pos = button.left - sc(4);
+        button
+    } else { hidden };
     let find = if filtering {
         let space = (pos - up.right - sc(12)).max(0);
         let width = (space * 2 / 5).clamp(sc(85).min(space), sc(235));
@@ -922,13 +928,13 @@ fn layout(cw: i32, filtering: bool) -> Layout {
     } else { hidden };
     let pill = rc(up.right + sc(7), by0, pos.max(up.right + sc(7)), by1);
     let [back, fwd, reload, search, view, more] = tools;
-    Layout { back, fwd, up, reload, pill, find, search, view, more, cmds: Vec::new() }
+    Layout { back, fwd, up, reload, pill, find, cancel_search, search, view, more, cmds: Vec::new() }
 }
 
 fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
 
 fn hit(l: &Layout, x: i32, y: i32) -> i32 {
-    for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (RELOAD, &l.reload), (SEARCH, &l.search), (VIEW, &l.view), (MORE, &l.more)] {
+    for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (RELOAD, &l.reload), (SEARCH, &l.search), (CANCEL_SEARCH, &l.cancel_search), (VIEW, &l.view), (MORE, &l.more)] {
         if inside(r, x, y) { return k; }
     }
     for (i, r) in l.cmds.iter().enumerate() { if inside(r, x, y) { return CMD + i as i32; } }
@@ -943,7 +949,7 @@ pub fn place_edit(chrome: HWND) {
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(chrome, &mut r);
         let input = workspace::type_edit(chrome);
-        let layout = layout(r.right, input.is_some());
+        let layout = layout(r.right, input.is_some(), workspace::search_pane() == Some(usize::from(workspace::is_chrome(chrome))));
         if let Some(input) = input {
             let f = layout.find;
             let ht = sc(20);
@@ -1036,7 +1042,7 @@ unsafe fn paint_chrome(hwnd: HWND) {
     winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
     SetBkMode(dc, TRANSPARENT as i32);
     let typing = workspace::type_edit(hwnd);
-    let l = layout(cr.right, typing.is_some());
+    let l = layout(cr.right, typing.is_some(), workspace::search_pane() == Some(PANE.get()));
     let hot = HOT.with(|h| h[PANE.get()].get());
     let hover = hv;
     let light = glow;
@@ -1055,6 +1061,13 @@ unsafe fn paint_chrome(hwnd: HWND) {
     for (i, r) in l.cmds.iter().enumerate() {
         light(dc, CMD + i as i32, *r, pal().bg, pal().hover, sc(8), hot == CMD + i as i32);
         text(dc, CMD_GLYPHS[i], *r, pal().text, DT_CENTER);
+    }
+
+    if l.cancel_search.right > l.cancel_search.left {
+        light(dc, CANCEL_SEARCH, l.cancel_search, pill(), pal().hover, sc(8), hot == CANCEL_SEARCH);
+        SelectObject(dc, f_txt);
+        text(dc, t!("Отменить поиск", "Cancel search", ja: "検索を終了", pt: "Cancelar busca", zh: "取消搜索"),
+            l.cancel_search, pal().text, DT_CENTER);
     }
 
     if let Some(input) = typing {
@@ -1246,7 +1259,7 @@ unsafe fn chrome_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, right: bool) -> L
     let layout_now = || {
         let mut r: RECT = std::mem::zeroed();
         GetClientRect(h, &mut r);
-        layout(r.right, workspace::type_edit(h).is_some())
+        layout(r.right, workspace::type_edit(h).is_some(), workspace::search_pane() == Some(PANE.get()))
     };
     match m {
         WM_PAINT => paint_chrome(h),
@@ -1272,6 +1285,10 @@ unsafe fn chrome_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, right: bool) -> L
                 return 0;
             }
             let k = hit(&l, x, y);
+            if k == CANCEL_SEARCH {
+                workspace::cancel_search(GetParent(h));
+                return 0;
+            }
             if k == NONE {
                 if let Some(i) = crumb_at(x, y) {
                     PRESS.with(|p| p[PANE.get()].set((CRUMB + i as i32, now())));

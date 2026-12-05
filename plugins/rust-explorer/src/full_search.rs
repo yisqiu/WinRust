@@ -35,7 +35,8 @@ pub(super) fn input(h:HWND, edit:HWND) {
 
 pub(super) fn start(h:HWND, q:&str) {
     let pane=PANE.get();
-    if q.is_empty() && ui::search_text().is_none(){return;}
+    if q.is_empty() && ui::search_text().is_none_or(|q| q.is_empty()){return;}
+    unsafe { workspace::begin_search(h, pane); }
     let generation=start_generation(pane,true);
     LATEST[pane].store(generation,Relaxed);
     folder_sizes::new_listing(pane);
@@ -94,7 +95,7 @@ pub(super) unsafe fn handle(raw:usize) {
         let scope=if source { "" } else { " (local)" };
         let title=tf!("поиск: {} — {}{}", "Search: {} — {}{}", ja: "検索：{} — {}{}", pt: "Pesquisa: {} — {}{}", zh: "搜索：{} — {}{}", job.query,total,scope);
         unsafe {SetWindowTextW(h,w(&title).as_ptr());}
-        let list=ST.with_borrow_mut(|st|{st.rows=rows; st.list});
+        let list=workspace::replace_search_rows(job.pane, rows);
         reset_thumbs();
         put(list,LVM_DELETEALLITEMS,0,0);
         put(list,LVM_SETITEMCOUNT,n,0);

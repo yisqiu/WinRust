@@ -1185,6 +1185,7 @@ fn apply_rows(h: HWND, dir: PathBuf, mut rows: Vec<Row>) {
         workspace::discard_type_filter(PANE.get());
         folder_sizes::new_listing(PANE.get());
         full_search::cancel(PANE.get());
+        unsafe { workspace::leave_search_for_navigation(h, PANE.get()); }
         folder_sizes::populate(&dir, &mut rows);
     }
     if !desk() && PANE.get() == 0 { unsafe { SetWindowTextW(h, w(&if is_pc(&dir) { label(&dir) } else { dir.to_string_lossy().into_owned() }).as_ptr()) }; }
@@ -1350,10 +1351,14 @@ fn toggle_view(h: HWND) {
 fn search_focus() {
     let edit = ST.with_borrow(|st| st.edit);
     unsafe {
-        SetWindowTextW(edit, w("? ").as_ptr());
+        let h = GetAncestor(edit, GA_ROOT);
+        workspace::begin_search(h, PANE.get());
+        if ui::search_text().is_none_or(|q| q.is_empty()) {
+            SetWindowTextW(edit, w("? ").as_ptr());
+            put(edit, EM_SETSEL, 2, 2);
+        }
         SetFocus(edit);
     }
-    put(edit, EM_SETSEL, 2, 2);
 }
 
 /// Wallpaper for the desktop window.
@@ -2629,7 +2634,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     6 => { if let Some(p) = up_from(&cur_dir()) { load(h, p) } }
                     7 => { ui::nav_refresh(); refresh_folder(h) }
                     8 => toggle_view(h),
-                    9 => { workspace::start_type(h, PANE.get(), 0); },
+                    9 => search_focus(),
                     10..=14 if !is_pc(&cur_dir()) => {
                         let (list, dir, paths) = selected();
                         match wp {
@@ -2944,6 +2949,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_GO => in_pane((wp >> 16) & 1, || {
                 let wp = wp & 0xffff;
+                if wp == 27 && workspace::cancel_search(h) { return 0; }
                 let (edit, list) = ST.with_borrow(|st| (st.edit, st.list));
                 if wp == 13 {
                     let mut buf = vec![0u16; GetWindowTextLengthW(edit) as usize + 1];

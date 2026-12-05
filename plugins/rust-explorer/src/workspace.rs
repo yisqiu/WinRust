@@ -35,6 +35,12 @@ enum RailRow {
 
 enum RenameTarget { Shortcut(u64), Rail(String) }
 
+struct SearchSession {
+    pane: usize,
+    restore_window: bool,
+    rows: Option<Vec<Row>>,
+}
+
 struct Workspace {
     right: HWND,
     address: HWND,
@@ -52,6 +58,7 @@ struct Workspace {
     visible: [Vec<u64>; 2],
     drag: Option<(usize, usize)>,
     active_right: bool,
+    search: Option<SearchSession>,
     frames: [RECT; 2],
     splitters: [HWND; 2],
     hover_splitter: HWND,
@@ -285,6 +292,7 @@ unsafe extern "system" fn splitter(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             0
         }
         WM_LBUTTONDOWN => {
+            if search_pane().is_some() { return 0; }
             let mut p: POINT = std::mem::zeroed();
             if GetCursorPos(&mut p) != 0 {
                 update(|w| w.resizing = Some((p.x, w.width_dip, w.left_share, wp & 4 != 0)));
@@ -360,7 +368,7 @@ unsafe extern "system" fn splitter(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 }
 
 unsafe fn reset_split(h: HWND) {
-    if update(|w| w.left_share = 500).is_some() {
+    if search_pane().is_none() && update(|w| w.left_share = 500).is_some() {
         save_pref(h, "pane-share", "500");
         relayout(h);
     }
@@ -515,7 +523,7 @@ pub unsafe fn init(h: HWND) {
     WORK.set(Some(Workspace {
         right, address, chrome, pairs, caption_buttons, bars: [middle, bottom],
         favorites: Vec::new(), favorite_scroll: 0, favorite_max_scroll: 0, favorite_press: None, favorite_edit: None,
-        shortcuts: Vec::new(), group: [0; 2], visible: Default::default(), drag: None, active_right: false, frames: Default::default(), splitters, hover_splitter: ptr::null_mut(), width_dip, left_share, rail_text, rail_icon, rail_rows: Vec::new(), rail_hot: None, rail_colors, drives: Vec::new(), visits: Vec::new(), resizing: None,
+        shortcuts: Vec::new(), group: [0; 2], visible: Default::default(), drag: None, active_right: false, search: None, frames: Default::default(), splitters, hover_splitter: ptr::null_mut(), width_dip, left_share, rail_text, rail_icon, rail_rows: Vec::new(), rail_hot: None, rail_colors, drives: Vec::new(), visits: Vec::new(), resizing: None,
     }));
     in_pane(1, || {
         let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 0, 16);
@@ -544,13 +552,21 @@ pub unsafe fn hydrate() {
     refresh_bars();
 }
 
+fn search_split(available: i32, minimum: i32, share: i32, search: Option<usize>) -> i32 {
+    match search {
+        Some(0) => available - minimum,
+        Some(_) => minimum,
+        None => (available * share / 1000).clamp(minimum, available - minimum),
+    }
+}
+
 pub unsafe fn layout(cw: i32, ch: i32) -> bool {
-    let Some((right, chrome, pairs, caption_buttons, bars, splitters, width, share)) =
-        with(|w| (w.right, w.chrome, w.pairs, w.caption_buttons, w.bars, w.splitters, w.width_dip, w.left_share)) else { return false };
+    let Some((right, chrome, pairs, caption_buttons, bars, splitters, width, share, search)) =
+        with(|w| (w.right, w.chrome, w.pairs, w.caption_buttons, w.bars, w.splitters, w.width_dip, w.left_share, w.search.as_ref().map(|s| s.pane))) else { return false };
     let middle = ui::sc(width).min(cw / 3);
     let available = (cw - middle).max(0);
     let min = ui::sc(155).min(available / 2);
-    let left = (available * share / 1000).clamp(min, available - min);
+    let left = search_split(available, min, share, search);
     let x = left + middle;
     let pad = ui::sc(8);
     let fw = (cw - 2 * pad).max(0);
@@ -573,7 +589,7 @@ pub unsafe fn layout(cw: i32, ch: i32) -> bool {
     let inset = ui::sc(5);
     let l = frames[0];
     let r = frames[1];
-    let (left_chrome, left_list) = ST.with_borrow(|st| (st.tab, st.list));
+    let (left_chrome, left_list) = in_pane(0, || ST.with_borrow(|st| (st.tab, st.list)));
     let button_width = ui::sc(44);
     let buttons_left = cw - 3 * button_width;
     let rail_top = top + inset;
@@ -1000,6 +1016,76 @@ unsafe fn item(list: HWND, row: usize, name: &str, image: Option<i32>) {
     it.iImage = image.unwrap_or(0);
     it.pszText = name.as_mut_ptr();
     put(list, LVM_INSERTITEMW, 0, &it as *const _ as isize);
+}
+
+pub fn search_pane() -> Option<usize> {
+    with(|w| w.search.as_ref().map(|s| s.pane)).flatten()
+}
+
+pub unsafe fn begin_search(h: HWND, pane: usize) {
+    if let Some(other) = search_pane() {
+        if other == pane { return; }
+        cancel_search(h);
+    }
+    close_type_filter(pane);
+    let restore_window = IsZoomed(h) == 0;
+    if update(|w| w.search = Some(SearchSession { pane, restore_window, rows: None })).is_none() { return; }
+    in_pane(pane, || ui::set_search(Some(String::new())));
+    focus_pane(h, pane == 1);
+    if restore_window { ShowWindow(h, SW_MAXIMIZE); }
+    relayout(h);
+    let chrome = in_pane(pane, || ST.with_borrow(|p| p.tab));
+    ui::place_edit(chrome);
+    InvalidateRect(chrome, ptr::null(), 0);
+}
+
+pub fn replace_search_rows(pane: usize, rows: Vec<Row>) -> HWND {
+    let (original, list) = ST.with_borrow_mut(|st| (std::mem::replace(&mut st.rows, rows), st.list));
+    update(|w| {
+        if let Some(s) = &mut w.search && s.pane == pane && s.rows.is_none() {
+            s.rows = Some(original);
+        }
+    });
+    list
+}
+
+unsafe fn end_search(h: HWND, pane: usize) -> Option<SearchSession> {
+    let old = update(|w| {
+        if !w.search.as_ref().is_some_and(|s| s.pane == pane) { return None; }
+        w.left_share = 500;
+        w.search.take()
+    }).flatten()?;
+    full_search::cancel(pane);
+    in_pane(pane, || ui::set_search(None));
+    if old.restore_window && IsZoomed(h) != 0 { ShowWindow(h, SW_RESTORE); }
+    relayout(h);
+    let chrome = in_pane(pane, || ST.with_borrow(|p| p.tab));
+    ui::place_edit(chrome);
+    InvalidateRect(chrome, ptr::null(), 0);
+    Some(old)
+}
+
+pub unsafe fn leave_search_for_navigation(h: HWND, pane: usize) {
+    end_search(h, pane);
+}
+
+pub unsafe fn cancel_search(h: HWND) -> bool {
+    let Some(pane) = search_pane() else { return false };
+    let Some(session) = end_search(h, pane) else { return false };
+    in_pane(pane, || {
+        let dir = cur_dir();
+        if let Some(rows) = session.rows {
+            apply_rows(h, dir, rows);
+        } else {
+            let (edit, list) = ST.with_borrow(|p| (p.edit, p.list));
+            SetWindowTextW(edit, w(&dir.to_string_lossy()).as_ptr());
+            SetFocus(list);
+        }
+        SetWindowTextW(h, w(&cur_dir().to_string_lossy()).as_ptr());
+        let list = ST.with_borrow(|p| p.list);
+        SetFocus(list);
+    });
+    true
 }
 
 pub fn type_edit(chrome: HWND) -> Option<HWND> {
@@ -1591,7 +1677,16 @@ pub unsafe fn add_drop(h: HWND, shelf: usize, dirs: &[PathBuf], x: i32, y: i32) 
 }
 
 pub unsafe fn key(h: HWND, control: HWND, key: usize) -> bool {
-    let Some((right, address, rail)) = with(|w| (w.right, w.address, w.bars[0])) else { return false };
+    let Some((right, address, rail, right_chrome, active_right)) =
+        with(|w| (w.right, w.address, w.bars[0], w.chrome, w.active_right)) else { return false };
+    if key == 27 && cancel_search(h) { return true; }
+    if key == 0x46 && GetKeyState(0x11) < 0 {
+        let pane = filter_pane(control).or_else(|| pane_for_list(control)).unwrap_or_else(|| {
+            if control == right_chrome || control == address { 1 } else { usize::from(active_right) }
+        });
+        in_pane(pane, || search_focus());
+        return true;
+    }
     if key == 0x71 && control == rail {
         let row = put(rail, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
         if let Ok(row) = usize::try_from(row) { start_shortcut_rename(h, 0, row); }
