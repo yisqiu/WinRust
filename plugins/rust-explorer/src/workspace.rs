@@ -1252,7 +1252,7 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if let Some(Some((row, start))) = update(|w| w.favorite_press.take()) {
                 ReleaseCapture();
                 if (x-start.x).abs() + (y-start.y).abs() <= ui::sc(5) {
-                    if favorite_hit(x,y) == Some(row) { open_shortcut(owner, 1, row, false); }
+                    if favorite_hit(x,y) == Some(row) { open_shortcut(owner, 1, row, active_pane() == 1); }
                 } else {
                     let mut pt = POINT { x, y };
                     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
