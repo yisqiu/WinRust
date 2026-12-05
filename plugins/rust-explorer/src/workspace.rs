@@ -1,7 +1,7 @@
 //! Extra file pane and two independent shortcut collections.
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
-use windows_sys::Win32::Graphics::Gdi::{BeginPaint, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, GetDC, HDC, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT};
+use windows_sys::Win32::Graphics::Gdi::{BeginPaint, DC_BRUSH, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, GetDC, HDC, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetDCBrushColor, SetTextColor, TRANSPARENT};
 use winrust_common::style::mix;
 
 const GROUP: usize = 4102;
@@ -37,7 +37,6 @@ enum RenameTarget { Shortcut(u64), Rail(String) }
 
 struct SearchSession {
     pane: usize,
-    restore_window: bool,
     rows: Option<Vec<Row>>,
 }
 
@@ -738,7 +737,7 @@ pub unsafe fn style_rail() {
     InvalidateRect(rail, ptr::null(), 1);
 }
 
-unsafe fn chip(dc: HDC, mut rect: RECT, entry: Option<&Shortcut>, mode: usize, icon_px: i32, selected: bool, wrap: bool, rail: bool, color: Option<u32>, symbol: Option<&str>, rail_list: HWND) {
+unsafe fn chip(dc: HDC, mut rect: RECT, entry: Option<&Shortcut>, mode: usize, icon_px: i32, selected: bool, wrap: bool, rail: bool, color: Option<u32>, symbol: Option<&str>, rail_list: HWND, editing: bool) {
     let name = entry.map_or("上一级", |s| s.label.as_str());
     let folder = entry.is_some_and(|s| s.folder_icon);
     let tone = color.unwrap_or(ui::pal().accent);
@@ -771,6 +770,11 @@ unsafe fn chip(dc: HDC, mut rect: RECT, entry: Option<&Shortcut>, mode: usize, i
         } else {
             ui::fill(dc, RECT { left: ix + iw * 3 / 4, right: ix + iw * 7 / 8, top: iy, bottom: iy + ui::sc(2) }, ui::pal().accent, 1);
         }
+    } else if !rail && entry.is_some_and(|s| s.path.is_none()) {
+        for offset in [-4, 0, 4] {
+            let top = iy + ui::sc(offset);
+            ui::fill(dc, RECT { left: ix, top, right: ix + iw, bottom: top + ui::sc(2) }, tone, ui::sc(2));
+        }
     } else if folder {
         let gold = color.unwrap_or_else(|| winrust_common::style::rgb(251, 192, 74));
         ui::fill(dc, RECT { left: icon.left, top: iy - iw * 3 / 8, right: icon.left + iw * 2 / 5, bottom: iy + 1 }, gold, ui::sc(2));
@@ -778,7 +782,7 @@ unsafe fn chip(dc: HDC, mut rect: RECT, entry: Option<&Shortcut>, mode: usize, i
     } else {
         ui::text(dc, if entry.is_none() { "↑" } else { "▤" }, icon, ui::pal().dim, DT_CENTER);
     }
-    if icon_only { return; }
+    if icon_only || editing { return; }
     if !rail { rect.left += ui::sc(3); rect.right -= ui::sc(5); }
     if mode == 0 { rect.top = icon.bottom; }
     else if mode == 1 { rect.right = icon.left - if rail { 0 } else { ui::sc(4) }; }
@@ -814,7 +818,7 @@ unsafe fn draw_shortcut(data: &NMLVCUSTOMDRAW) -> LRESULT {
         .and_then(|i| RAIL_COLORS.get(i)).map(|(_, c)| *c);
     let font = ui::font(11, 400, ui::ui_face());
     let old = SelectObject(data.nmcd.hdc, font as _);
-    chip(data.nmcd.hdc, rect, entry.as_ref(), mode, icon, hot, false, true, color, history.then_some("◷"), data.nmcd.hdr.hwndFrom);
+    chip(data.nmcd.hdc, rect, entry.as_ref(), mode, icon, hot, false, true, color, history.then_some("◷"), data.nmcd.hdr.hwndFrom, false);
     SelectObject(data.nmcd.hdc, old);
     DeleteObject(font as _);
     CDRF_SKIPDEFAULT as LRESULT
@@ -891,7 +895,14 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     r.bottom -= scroll;
                     if r.bottom < 0 || r.top >= cr.bottom { continue; }
                     let entry = shortcut(1, i);
-                    chip(dc, r, entry.as_ref(), 2, 16, pressed.is_some_and(|(row, _)| row == i), r.bottom-r.top > ui::sc(28), false, None, None, ptr::null_mut());
+                    let editing = entry.as_ref().is_some_and(|s| with(|w| matches!(
+                        w.favorite_edit.as_ref(), Some((_, RenameTarget::Shortcut(id))) if *id == s.id
+                    )).unwrap_or(false));
+                    if editing {
+                        ui::fill(dc, r, ui::pal().accent, ui::sc(7));
+                        r = RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 };
+                    }
+                    chip(dc, r, entry.as_ref(), 2, 16, pressed.is_some_and(|(row, _)| row == i), r.bottom-r.top > ui::sc(28), false, None, None, ptr::null_mut(), editing);
                 }
             }
             SelectObject(dc, old);
@@ -901,6 +912,7 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_ERASEBKGND => 1,
         WM_LBUTTONDOWN => {
+            end_inline_favorite_rename(owner, h);
             if let Some(row) = favorite_hit(x, y) {
                 SetFocus(h);
                 SetCapture(h);
@@ -930,6 +942,7 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         WM_RBUTTONUP => {
+            end_inline_favorite_rename(owner, h);
             let mut pt = POINT { x, y };
             use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
             ClientToScreen(h, &mut pt);
@@ -937,6 +950,7 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         WM_MOUSEWHEEL => {
+            end_inline_favorite_rename(owner, h);
             let dy = (wp >> 16) as i16 as i32;
             update(|w| w.favorite_scroll = (w.favorite_scroll - dy.signum() * ui::sc(33)).clamp(0, w.favorite_max_scroll));
             InvalidateRect(h, ptr::null(), 0);
@@ -945,7 +959,8 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_CTLCOLOREDIT => {
             SetTextColor(wp as _, ui::pal().text);
             SetBkColor(wp as _, ui::pal().bg);
-            GetClassLongPtrW(owner, GCLP_HBRBACKGROUND) as LRESULT
+            SetDCBrushColor(wp as _, ui::pal().bg);
+            GetStockObject(DC_BRUSH) as LRESULT
         }
         _ => DefWindowProcW(h, msg, wp, lp),
     }
@@ -962,6 +977,12 @@ fn rename_target(shelf: usize, row: usize) -> Option<(RenameTarget, String)> {
     Some((RenameTarget::Rail(format!("rail-label:{}", rail_color_key(row)?)), name))
 }
 
+unsafe fn end_inline_favorite_rename(owner: HWND, bar: HWND) {
+    if with(|w| w.favorite_edit.as_ref().is_some_and(|(edit, _)| GetParent(*edit) == bar)).unwrap_or(false) {
+        end_favorite_rename(owner, false);
+    }
+}
+
 unsafe fn start_shortcut_rename(owner: HWND, shelf: usize, row: usize) {
     let Some((target, name)) = rename_target(shelf, row) else { return };
     let Some((bar, favorite, scroll)) = with(|w| (w.bars[shelf], w.favorites.get(row).copied(), w.favorite_scroll)) else { return };
@@ -975,10 +996,26 @@ unsafe fn start_shortcut_rename(owner: HWND, shelf: usize, row: usize) {
         if put(bar, LVM_GETITEMRECT, row, &mut rect as *mut _ as isize) == 0 { return; }
         rect
     };
+    end_favorite_rename(owner, false);
+    if shelf == 1 {
+        let edit = child(bar, "EDIT", &name, WS_TABSTOP | ES_AUTOHSCROLL as u32, 0);
+        if edit.is_null() { return; }
+        let font = ui::font(12, 400, ui::ui_face());
+        put(edit, WM_SETFONT, font as usize, 0);
+        put(edit, EM_SETMARGINS, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, 0);
+        let height = ui::sc(17);
+        let inset = ui::sc(30);
+        SetWindowPos(edit, HWND_TOP, rect.left + inset, (rect.top + rect.bottom - height) / 2,
+            (rect.right - rect.left - inset - ui::sc(4)).max(1), height, SWP_NOACTIVATE);
+        update(|w| w.favorite_edit = Some((edit, target)));
+        InvalidateRect(bar, &rect, 0);
+        SetFocus(edit);
+        put(edit, EM_SETSEL, 0, -1);
+        return;
+    }
     let mut anchor = POINT { x: rect.left, y: rect.top };
     windows_sys::Win32::Graphics::Gdi::ClientToScreen(bar, &mut anchor);
     windows_sys::Win32::Graphics::Gdi::ScreenToClient(owner, &mut anchor);
-    end_favorite_rename(owner, false);
     let edit = child(owner, "EDIT", &name, WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32, 0);
     let width = (rect.right - rect.left).max(ui::sc(210));
     SetWindowPos(edit, HWND_TOP, anchor.x, anchor.y, width, ui::sc(28), 0);
@@ -1002,7 +1039,10 @@ unsafe fn end_favorite_rename(owner: HWND, commit: bool) {
             }
         }
     }
+    let parent = GetParent(edit);
+    let font = if parent != owner { put(edit, WM_GETFONT, 0, 0) } else { 0 };
     DestroyWindow(edit);
+    if font != 0 { DeleteObject(font as _); }
     refresh_bars();
 }
 
@@ -1028,11 +1068,9 @@ pub unsafe fn begin_search(h: HWND, pane: usize) {
         cancel_search(h);
     }
     close_type_filter(pane);
-    let restore_window = IsZoomed(h) == 0;
-    if update(|w| w.search = Some(SearchSession { pane, restore_window, rows: None })).is_none() { return; }
+    if update(|w| w.search = Some(SearchSession { pane, rows: None })).is_none() { return; }
     in_pane(pane, || ui::set_search(Some(String::new())));
     focus_pane(h, pane == 1);
-    if restore_window { ShowWindow(h, SW_MAXIMIZE); }
     relayout(h);
     let chrome = in_pane(pane, || ST.with_borrow(|p| p.tab));
     ui::place_edit(chrome);
@@ -1057,7 +1095,6 @@ unsafe fn end_search(h: HWND, pane: usize) -> Option<SearchSession> {
     }).flatten()?;
     full_search::cancel(pane);
     in_pane(pane, || ui::set_search(None));
-    if old.restore_window && IsZoomed(h) != 0 { ShowWindow(h, SW_RESTORE); }
     relayout(h);
     let chrome = in_pane(pane, || ST.with_borrow(|p| p.tab));
     ui::place_edit(chrome);
@@ -1076,11 +1113,9 @@ pub unsafe fn cancel_search(h: HWND) -> bool {
         let dir = cur_dir();
         if let Some(rows) = session.rows {
             apply_rows(h, dir, rows);
-        } else {
-            let (edit, list) = ST.with_borrow(|p| (p.edit, p.list));
-            SetWindowTextW(edit, w(&dir.to_string_lossy()).as_ptr());
-            SetFocus(list);
         }
+        let edit = ST.with_borrow(|p| p.edit);
+        SetWindowTextW(edit, w(&cur_dir().to_string_lossy()).as_ptr());
         SetWindowTextW(h, w(&cur_dir().to_string_lossy()).as_ptr());
         let list = ST.with_borrow(|p| p.list);
         SetFocus(list);
