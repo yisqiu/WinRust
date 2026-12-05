@@ -47,21 +47,42 @@ pub(super) fn set_target(target: Target) {
     }
 }
 
-unsafe fn activate_explorer() {
-    let Some(exe) = std::env::var_os("ProgramFiles").map(|root| PathBuf::from(root).join(r"rust-explorer\rust-explorer.exe")) else { return; };
+unsafe fn explorer_window(exe: &std::path::Path) -> HWND {
     let expected = exe.to_string_lossy();
     let class = super::wide("RustExplorer");
     let mut hwnd = std::ptr::null_mut();
     loop {
         hwnd = FindWindowExW(std::ptr::null_mut(), hwnd, class.as_ptr(), std::ptr::null());
-        if hwnd.is_null() { break; }
-        if IsWindowVisible(hwnd) != 0 && super::exe_of(hwnd).eq_ignore_ascii_case(&expected) {
-            super::bring(hwnd);
-            return;
+        if hwnd.is_null() || (IsWindowVisible(hwnd) != 0 && super::exe_of(hwnd).eq_ignore_ascii_case(&expected)) {
+            return hwnd;
         }
     }
+}
+
+unsafe fn activate_explorer(point: POINT) {
+    let Some(exe) = std::env::var_os("ProgramFiles").map(|root| PathBuf::from(root).join(r"rust-explorer\rust-explorer.exe")) else { return; };
+    let window = explorer_window(&exe);
+    if !window.is_null() {
+        super::bring(window);
+        center(window, point);
+        return;
+    }
     use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new(&exe).arg("--activate").creation_flags(0x08000000).spawn();
+    if std::process::Command::new(&exe).arg("--activate").creation_flags(0x08000000).spawn().is_ok() {
+        let _ = std::thread::Builder::new().name("center-rust-explorer".into()).spawn(move || {
+            for _ in 0..80 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                unsafe {
+                    let window = explorer_window(&exe);
+                    if !window.is_null() {
+                        center(window, point);
+                        super::force_fg(window);
+                        break;
+                    }
+                }
+            }
+        });
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -108,9 +129,9 @@ pub(super) unsafe fn press(bar: HWND, blank_left: bool, x: i32, y: i32) {
         PREVIOUS.set(Some(second));
         return;
     }
-    if action == Target::Explorer { activate_explorer(); return; }
     let mut point = POINT { x, y };
     if ClientToScreen(bar, &mut point) != 0 {
+        if action == Target::Explorer { activate_explorer(point); return; }
         let _ = std::thread::Builder::new()
             .name("activate-arke".into())
             .spawn(move || activate(point));
@@ -142,42 +163,46 @@ fn activate(point: POINT) {
         if hwnd.is_null() {
             return;
         }
-        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..std::mem::zeroed()
-        };
-        if GetMonitorInfoW(monitor, &mut info) == 0 {
-            return;
-        }
-        for _ in 0..2 {
-            if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
-                ShowWindow(hwnd, SW_RESTORE);
-            }
-        }
-        let work = info.rcWork;
-        for _ in 0..2 {
-            let mut bounds: RECT = std::mem::zeroed();
-            if GetWindowRect(hwnd, &mut bounds) == 0 {
-                break;
-            }
-            let (w, h) = (
-                (work.right - work.left).max(1),
-                (work.bottom - work.top).max(1),
-            );
-            let width = (bounds.right - bounds.left).clamp(1, w);
-            let height = (bounds.bottom - bounds.top).clamp(1, h);
-            let (x, y) = (work.left + (w - width) / 2, work.top + (h - height) / 2);
-            if (bounds.left, bounds.top, bounds.right, bounds.bottom)
-                == (x, y, x + width, y + height)
-            {
-                break;
-            }
-            if SetWindowPos(hwnd, HWND_TOP, x, y, width, height, SWP_NOACTIVATE) == 0 {
-                break;
-            }
-        }
+        center(hwnd, point);
         super::force_fg(hwnd);
+    }
+}
+
+unsafe fn center(hwnd: HWND, point: POINT) {
+    let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..std::mem::zeroed()
+    };
+    if GetMonitorInfoW(monitor, &mut info) == 0 {
+        return;
+    }
+    for _ in 0..2 {
+        if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+    }
+    let work = info.rcWork;
+    for _ in 0..2 {
+        let mut bounds: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut bounds) == 0 {
+            break;
+        }
+        let (w, h) = (
+            (work.right - work.left).max(1),
+            (work.bottom - work.top).max(1),
+        );
+        let width = (bounds.right - bounds.left).clamp(1, w);
+        let height = (bounds.bottom - bounds.top).clamp(1, h);
+        let (x, y) = (work.left + (w - width) / 2, work.top + (h - height) / 2);
+        if (bounds.left, bounds.top, bounds.right, bounds.bottom)
+            == (x, y, x + width, y + height)
+        {
+            break;
+        }
+        if SetWindowPos(hwnd, HWND_TOP, x, y, width, height, SWP_NOACTIVATE) == 0 {
+            break;
+        }
     }
 }
 

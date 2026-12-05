@@ -1965,7 +1965,7 @@ mod sh {
     impl IDropTarget_Impl for DropT_Impl {
         fn DragEnter(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
             let mut paths = o.ok().and_then(hdrop_paths).unwrap_or_default();
-            if super::workspace::shelf_of(self.own as _).is_some() { paths.retain(|path| path.is_dir()); }
+            if super::workspace::shelf_of(self.own as _) == Some(1) { paths.retain(|path| path.is_dir()); }
             *self.dragged.borrow_mut() = paths;
             unsafe { self.offer(k, pt, e) };
             Ok(())

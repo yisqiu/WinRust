@@ -76,6 +76,7 @@ struct Workspace {
     rail_hot: Option<usize>,
     rail_colors: std::collections::BTreeMap<String, usize>,
     rail_glyphs: std::collections::BTreeMap<String, usize>,
+    rail_ico_paths: std::collections::BTreeMap<String, String>,
     drives: Vec<PathBuf>,
     visits: Vec<workspace_config::Visit>,
     resizing: Option<(i32, i32, i32, bool)>,
@@ -532,6 +533,8 @@ pub unsafe fn init(h: HWND) {
         .filter(|n| matches!(n, 16 | 32)).unwrap_or(16);
     let rail_colors = read_rail_choices("rail-colors.txt", RAIL_COLORS.len());
     let rail_glyphs = read_rail_choices("rail-glyphs.txt", RAIL_GLYPHS.len());
+    let rail_ico_paths = pref("rail-custom-icons.txt").unwrap_or_default().lines()
+        .filter_map(|line| line.split_once('\t')).map(|(key, path)| (key.to_owned(), path.to_owned())).collect();
     let width_dip = pref("rail-width.txt").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(64).clamp(24, 240);
     let left_chrome = ST.with_borrow(|st| st.tab);
     let type_edits = [left_chrome, chrome].map(|bar| {
@@ -559,7 +562,7 @@ pub unsafe fn init(h: HWND) {
     WORK.set(Some(Workspace {
         right, address, chrome, pairs, caption_buttons, copy_path, bars: [middle, bottom],
         favorites: Vec::new(), favorite_scroll: 0, favorite_max_scroll: 0, favorite_press: None, favorite_marker: None, favorite_target: None, favorite_edit: None,
-        shortcuts: Vec::new(), group: [0; 2], visible: Default::default(), drag: None, active_right: false, search: None, frames: Default::default(), splitters, hover_splitter: ptr::null_mut(), width_dip, left_share, rail_text, rail_icon, rail_rows: Vec::new(), rail_hot: None, rail_colors, rail_glyphs, drives: Vec::new(), visits: Vec::new(), resizing: None,
+        shortcuts: Vec::new(), group: [0; 2], visible: Default::default(), drag: None, active_right: false, search: None, frames: Default::default(), splitters, hover_splitter: ptr::null_mut(), width_dip, left_share, rail_text, rail_icon, rail_rows: Vec::new(), rail_hot: None, rail_colors, rail_glyphs, rail_ico_paths, drives: Vec::new(), visits: Vec::new(), resizing: None,
     }));
     in_pane(1, || {
         let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 0, 16);
@@ -572,7 +575,7 @@ pub unsafe fn init(h: HWND) {
     });
     for (pane, edit) in type_edits.into_iter().enumerate() { in_pane(pane, || ST.with_borrow_mut(|p| p.filter_edit = edit)); }
     ui::style_list(right);
-    for target in [right, middle, bottom] { let _ = sh::register_drop(target, h as isize); }
+    for target in [right, middle, copy_path, bottom] { let _ = sh::register_drop(target, h as isize); }
     style_rail();
 }
 
@@ -743,6 +746,7 @@ const RAIL_COLORS: [(&str, u32); 7] = [
 ];
 
 const PATH_RAIL_KEY: &str = "copy-full-path";
+const RAIL_IMPORT_ICON: usize = 4140;
 const RAIL_GLYPH_FIRST: usize = 4130;
 const RAIL_GLYPHS: [(&str, &str); 9] = [
     ("默认图标", ""), ("复制", "\u{E8C8}"), ("链接", "\u{E71B}"),
@@ -768,12 +772,63 @@ fn rail_glyph(key: &str) -> Option<&'static str> {
         .and_then(|i| RAIL_GLYPHS.get(i)).map(|(_, glyph)| *glyph)
 }
 
+thread_local! {
+    static RAIL_ICO_CACHE: RefCell<std::collections::BTreeMap<(String, i32), HICON>> = RefCell::new(Default::default());
+}
+
+unsafe fn rail_ico(key: &str, size: i32) -> HICON {
+    let Some(path) = with(|w| w.rail_ico_paths.get(key).or_else(|| if w.rail_glyphs.contains_key(key) { None } else { w.rail_ico_paths.get("default") }).cloned()).flatten() else {
+        return ptr::null_mut();
+    };
+    RAIL_ICO_CACHE.with_borrow_mut(|cache| {
+        *cache.entry((path, size)).or_insert_with_key(|(path, size)| {
+            LoadImageW(ptr::null_mut(), w(path).as_ptr(), IMAGE_ICON, *size, *size, LR_LOADFROMFILE) as HICON
+        })
+    })
+}
+
+unsafe fn set_rail_ico(h: HWND, key: &str, path: Option<String>) {
+    let Some(mut next) = with(|w| w.rail_ico_paths.clone()) else { return };
+    if let Some(path) = path { next.insert(key.to_owned(), path); }
+    else if next.remove(key).is_none() { return; }
+    let content = next.iter().map(|(key, path)| format!("{key}\t{path}\n")).collect::<String>();
+    if save_pref(h, "rail-custom-icons.txt", &content) {
+        RAIL_ICO_CACHE.with_borrow_mut(|cache| {
+            for icon in std::mem::take(cache).into_values().filter(|icon| !icon.is_null()) { DestroyIcon(icon); }
+        });
+        if let Some(controls) = update(|w| { w.rail_ico_paths = next; [w.bars[0], w.copy_path] }) {
+            for control in controls { InvalidateRect(control, ptr::null(), 0); }
+        }
+    }
+}
+
+unsafe fn pick_rail_ico(h: HWND, key: &str) {
+    use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OFN_NOCHANGEDIR};
+    let mut file = vec![0u16; 32768];
+    let filter = w("Windows 图标 (*.ico)\0*.ico\0");
+    let mut dialog: OPENFILENAMEW = std::mem::zeroed();
+    dialog.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    dialog.hwndOwner = h;
+    dialog.lpstrFilter = filter.as_ptr();
+    dialog.lpstrFile = file.as_mut_ptr();
+    dialog.nMaxFile = file.len() as u32;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if GetOpenFileNameW(&mut dialog) == 0 { return; }
+    let icon = LoadImageW(ptr::null_mut(), file.as_ptr(), IMAGE_ICON, 32, 32, LR_LOADFROMFILE) as HICON;
+    if icon.is_null() { warn(h, "无法读取这个 ICO 图标。"); return; }
+    DestroyIcon(icon);
+    let n = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+    set_rail_ico(h, key, Some(String::from_utf16_lossy(&file[..n])));
+}
+
 unsafe fn rail_style_menu(menu: HMENU, key: &str, colors: bool) {
     let icon_menu = CreatePopupMenu();
     let icon = with(|w| w.rail_glyphs.get(key).copied().unwrap_or(0)).unwrap_or(0);
     for (i, (title, glyph)) in RAIL_GLYPHS.iter().enumerate() {
         crate::menu::item(icon_menu, RAIL_GLYPH_FIRST + i, glyph, title, i == icon);
     }
+    crate::menu::sep(icon_menu);
+    crate::menu::item(icon_menu, RAIL_IMPORT_ICON, "\u{E8B7}", "选择 ICO 文件…", false);
     crate::menu::submenu(menu, "\u{E790}", if colors { "更换图标" } else { "更换默认图标" }, icon_menu);
     if colors {
         let color_menu = CreatePopupMenu();
@@ -786,10 +841,12 @@ unsafe fn rail_style_menu(menu: HMENU, key: &str, colors: bool) {
 }
 
 unsafe fn apply_rail_style(h: HWND, key: &str, action: usize) {
+    if action == RAIL_IMPORT_ICON { pick_rail_ico(h, key); return; }
     let glyph = (RAIL_GLYPH_FIRST..RAIL_GLYPH_FIRST + RAIL_GLYPHS.len()).contains(&action);
     let value = if glyph { action - RAIL_GLYPH_FIRST } else if (4170..=4176).contains(&action) {
         action - 4170
     } else { return };
+    if glyph { set_rail_ico(h, key, None); }
     let Some(mut next) = with(|w| if glyph { w.rail_glyphs.clone() } else { w.rail_colors.clone() }) else { return };
     if value == 0 { next.remove(key); } else { next.insert(key.to_owned(), value); }
     let content = next.iter().map(|(key, value)| format!("{key}\t{value}\n")).collect::<String>();
@@ -844,7 +901,7 @@ pub unsafe fn style_rail() {
     if let Some(button) = with(|w| w.copy_path) { InvalidateRect(button, ptr::null(), 0); }
 }
 
-unsafe fn chip(dc: HDC, mut rect: RECT, entry: Option<&Shortcut>, mode: usize, icon_px: i32, selected: bool, wrap: bool, rail: bool, color: Option<u32>, symbol: Option<&str>, rail_list: HWND, editing: bool) {
+unsafe fn chip(dc: HDC, mut rect: RECT, entry: Option<&Shortcut>, mode: usize, icon_px: i32, selected: bool, wrap: bool, rail: bool, color: Option<u32>, symbol: Option<&str>, rail_list: HWND, editing: bool, custom: HICON) {
     let name = entry.map_or("上一级", |s| s.label.as_str());
     let folder = entry.is_some_and(|s| s.folder_icon);
     let tone = color.unwrap_or(ui::pal().accent);
@@ -864,7 +921,9 @@ unsafe fn chip(dc: HDC, mut rect: RECT, entry: Option<&Shortcut>, mode: usize, i
     };
     let iy = if mode == 0 && !icon_only { rect.top + iw / 2 } else { (rect.top + rect.bottom) / 2 };
     let icon = RECT { left: ix, right: ix + iw, top: iy - iw / 2, bottom: iy + iw / 2 };
-    if let Some(symbol) = symbol {
+    if !custom.is_null() {
+        DrawIconEx(dc, icon.left, icon.top, custom, iw, iw, 0, ptr::null_mut(), DI_NORMAL);
+    } else if let Some(symbol) = symbol {
         if symbol.chars().next().is_some_and(|c| ('\u{E000}'..='\u{F8FF}').contains(&c)) {
             let face = winrust_common::style::icon_face();
             let font = ui::font(icon_px.min((iw * 96 / ui::sc(96).max(1)).max(8)), 400, face);
@@ -935,7 +994,7 @@ unsafe fn draw_shortcut(data: &NMLVCUSTOMDRAW) -> LRESULT {
     let symbol = rail_glyph(key.as_deref().unwrap_or("default")).or_else(|| history.then_some("◷"));
     let font = ui::font(11, 400, ui::ui_face());
     let old = SelectObject(data.nmcd.hdc, font as _);
-    chip(data.nmcd.hdc, rect, entry.as_ref(), mode, icon, hot, false, true, color, symbol, data.nmcd.hdr.hwndFrom, false);
+    chip(data.nmcd.hdc, rect, entry.as_ref(), mode, icon, hot, false, true, color, symbol, data.nmcd.hdr.hwndFrom, false, rail_ico(key.as_deref().unwrap_or("default"), ui::sc(icon)));
     SelectObject(data.nmcd.hdc, old);
     DeleteObject(font as _);
     CDRF_SKIPDEFAULT as LRESULT
@@ -1089,7 +1148,7 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         ui::fill(dc, r, ui::pal().accent, ui::sc(7));
                         r = RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 };
                     }
-                    chip(dc, r, entry.as_ref(), 2, 16, pressed.is_some_and(|(row, _)| row == i), r.bottom-r.top > ui::sc(28), false, None, None, ptr::null_mut(), editing);
+                    chip(dc, r, entry.as_ref(), 2, 16, pressed.is_some_and(|(row, _)| row == i), r.bottom-r.top > ui::sc(28), false, None, None, ptr::null_mut(), editing, ptr::null_mut());
                 }
             }
             if let Some(Some((x, top, bottom))) = with(|w| w.favorite_marker) {
@@ -2239,7 +2298,7 @@ pub unsafe fn draw_caption_button(owner: HWND, lp: LPARAM) -> bool {
         let hot = CAPTION_HOT.get() == item.hwndItem as usize || item.itemState & ODS_SELECTED as u32 != 0;
         let font = ui::font(11, 400, ui::ui_face());
         let old = SelectObject(item.hDC, font as _);
-        chip(item.hDC, item.rcItem, Some(&entry), mode, icon, hot, false, true, color, Some(glyph), ptr::null_mut(), false);
+        chip(item.hDC, item.rcItem, Some(&entry), mode, icon, hot, false, true, color, Some(glyph), ptr::null_mut(), false, rail_ico(PATH_RAIL_KEY, ui::sc(icon)));
         SelectObject(item.hDC, old);
         DeleteObject(font as _);
         return true;
@@ -2452,7 +2511,7 @@ unsafe fn move_favorite_up(h: HWND, entry: &Shortcut) {
 
 pub fn cancel_drag() { update(|w| w.drag = None); }
 
-pub fn shelf_of(list: HWND) -> Option<usize> { with(|w| w.bars.iter().position(|&bar| bar == list)).flatten() }
+pub fn shelf_of(list: HWND) -> Option<usize> { with(|w| if w.copy_path == list { Some(0) } else { w.bars.iter().position(|&bar| bar == list) }).flatten() }
 
 pub fn is_right(list: HWND) -> bool { with(|w| w.right == list).unwrap_or(false) }
 
