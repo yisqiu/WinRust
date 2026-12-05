@@ -10,7 +10,7 @@ use std::{
     os::windows::io::FromRawHandle,
     path::PathBuf,
     ptr,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -20,6 +20,7 @@ mod changes;
 mod dirpipe;
 mod hardnames;
 mod linktot;
+mod scm;
 use common::*;
 use windows_sys::Win32::{
     Foundation::*,
@@ -199,7 +200,6 @@ impl Index {
         if seen != live { return None; }
         let mut idx = Index { ents, sizes, children: Default::default(), links, arena, live, garbage: arena_len.saturating_sub(used) };
         idx.rebuild_children();
-        idx.rebuild_link_locations();
         Some((idx, jid, usn))
     }
 
@@ -423,7 +423,7 @@ fn maintain(drive: char, sh: Arc<RwLock<Shared>>) {
 /// Per-drive snapshot path. Under the account's own LOCALAPPDATA: for the SYSTEM service that is its private
 /// profile, so other users cannot read a listing of every file name on the disk.
 fn index_path(drive: char) -> Option<PathBuf> {
-    Some(PathBuf::from(env::var_os("LOCALAPPDATA")?).join("rs-search").join(format!("index-{drive}.bin")))
+    Some(PathBuf::from(env::var_os("LOCALAPPDATA")?).join(scm::prefix()).join(format!("index-{drive}.bin")))
 }
 
 /// The saved index and the journal position to resume from, if it still fits this volume's journal.
@@ -433,11 +433,13 @@ fn load_saved(drive: char, j: &USN_JOURNAL_DATA_V0) -> Option<(Index, i64)> {
 }
 
 /// Writes the snapshot (temp file + rename, so a crash never leaves a torn file) if anything changed.
-fn save(drive: char, sh: &RwLock<Shared>) {
-    let Some(path) = index_path(drive) else { return };
+fn save(drive: char, sh: &RwLock<Shared>) -> bool {
+    static SAVER: Mutex<()> = Mutex::new(());
+    let _single_writer = SAVER.lock().unwrap();
+    let Some(path) = index_path(drive) else { return false };
     let g = sh.read().unwrap();
     if !g.dirty {
-        return;
+        return true;
     }
     let tmp = path.with_extension("tmp");
     let r = fs::create_dir_all(path.parent().unwrap()).and_then(|_| {
@@ -452,8 +454,12 @@ fn save(drive: char, sh: &RwLock<Shared>) {
         Ok(()) => {
             let mut g = sh.write().unwrap();
             if (g.jid, g.usn) == position { g.dirty = false; }
+            true
         },
-        Err(e) => eprintln!("cannot save index to {}: {e}", path.display()),
+        Err(e) => {
+            eprintln!("cannot save index to {}: {e}", path.display());
+            false
+        },
     }
 }
 
@@ -567,7 +573,7 @@ fn pipe_security(allow: Option<&str>) -> Result<Option<SECURITY_ATTRIBUTES>, Str
     Ok(Some(SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 }))
 }
 
-fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
+fn serve(drive: char, allow: Option<String>, ready: impl FnOnce(Arc<RwLock<Shared>>)) -> Result<(), String> {
     let sa = pipe_security(allow.as_deref())?;
     let h = open_volume(drive)?;
     let j = journal(h)?; // read the cursor BEFORE scanning so no change is missed
@@ -582,7 +588,16 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
     let idx = Arc::new(RwLock::new(Shared { idx, jid: j.UsnJournalID, usn, dirty: how == "scanned" }));
 
     let sh = idx.clone();
-    thread::spawn(move || maintain(drive, sh));
+    thread::spawn(move || {
+        if how == "loaded" {
+            // The persisted totals and path lookup already answer requests.
+            // Reconstruct the incremental hard-link map under a read lock so
+            // warm service startup and named-pipe reads can run in parallel.
+            let locations = sh.read().unwrap().idx.link_location_map();
+            sh.write().unwrap().idx.links.set_locations(locations);
+        }
+        maintain(drive, sh);
+    });
     let sh = idx.clone();
     thread::spawn(move || loop {
         save(drive, &sh);
@@ -591,11 +606,12 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
 
     let name: Vec<u16> = pipe_name(drive).encode_utf16().chain([0]).collect();
     let pipe = unsafe {
-        CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 1 << 16, 1 << 16, 0, sa.as_ref().map_or(ptr::null(), |s| s as *const _))
+        CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 16, 1 << 16, 0, sa.as_ref().map_or(ptr::null(), |s| s as *const _))
     };
     if pipe == INVALID_HANDLE_VALUE {
         return Err(format!("cannot create pipe (error {}); is a server already running?", unsafe { GetLastError() }));
     }
+    ready(idx.clone());
     loop {
         let ok = unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) };
         if ok != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED {
@@ -635,8 +651,6 @@ fn bench(drive: char, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-const TASK: &str = "rs-search";
-
 fn ps(script: &str) -> Result<String, String> {
     let o = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
@@ -649,59 +663,50 @@ fn ps(script: &str) -> Result<String, String> {
     }
 }
 
-fn install_dir() -> std::path::PathBuf {
-    std::path::Path::new(&env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into())).join("rs-search")
+fn install_dir() -> PathBuf {
+    PathBuf::from(env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into())).join(scm::prefix())
 }
 
-/// Runs `rs --serve` for every fixed NTFS drive at boot, as SYSTEM, from Program Files (admin-only writable:
-/// a SYSTEM task must never run a binary from a user-writable folder). The installing user gets the pipes.
+fn manage_services(action: &str, sid: &str, drives: &[char]) -> Result<(), String> {
+    fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
+    let source = env::current_exe().map_err(|e| e.to_string())?;
+    let list = drives.iter().map(char::to_string).collect::<Vec<_>>().join(",");
+    let args = format!("$action={}; $sid={}; $drives={}; $prefix={}; $dir={}; $source={};\n",
+        quote(action), quote(sid), quote(&list), quote(&scm::prefix()),
+        quote(&install_dir().to_string_lossy()), quote(&source.to_string_lossy()));
+    ps(&(args + include_str!("scm_install.ps1"))).map(|_| ())
+}
+
+/// Install one SCM service per fixed NTFS volume. Services run as SYSTEM;
+/// the signed-in desktop user's SID is the only non-admin pipe grant.
 fn install() -> Result<(), String> {
-    // the installer passes the signed-in user's SID when UAC was answered with another administrator
-    let (sid, who) = match env::var(winrust_common::reg::SID_ENV).ok().filter(|s| winrust_common::reg::valid_sid(s)) {
-        Some(sid) => (sid, String::new()),
-        None => {
-            let who = ps("whoami /user /fo csv /nh")?;
-            (who.trim().rsplit('"').nth(1).unwrap_or("").to_string(), who) // "DOM\user","S-1-5-..."
-        }
+    let sid = match env::var(winrust_common::reg::SID_ENV).ok().filter(|s| winrust_common::reg::valid_sid(s)) {
+        Some(sid) => sid,
+        None => ps("whoami /user /fo csv /nh")?.trim().rsplit('"').nth(1).unwrap_or("").to_string(),
     };
-    if !winrust_common::reg::valid_sid(&sid) {
-        return Err(format!("cannot determine your SID from: {who}"));
-    }
+    if !winrust_common::reg::valid_sid(&sid) { return Err("cannot determine desktop user SID".into()); }
     let drives = fixed_ntfs_drives();
-    if drives.is_empty() {
-        return Err("no fixed NTFS drives found".into());
-    }
-    let _ = ps(&format!("Get-ScheduledTask -TaskName '{TASK}*' -ErrorAction SilentlyContinue | Stop-ScheduledTask; Start-Sleep 1"));
-    let dir = install_dir();
-    let dst = dir.join("rs.exe");
-    let me = env::current_exe().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e} (run as admin)", dir.display()))?;
-    if me.canonicalize().ok() != dst.canonicalize().ok() {
-        std::fs::copy(&me, &dst).map_err(|e| format!("copy to {}: {e}", dst.display()))?;
-    }
-    let list = drives.iter().map(|d| format!("'{d}'")).collect::<Vec<_>>().join(",");
-    ps(&format!(
-        "Unregister-ScheduledTask -TaskName {TASK} -Confirm:$false -ErrorAction SilentlyContinue; \
-         $t = New-ScheduledTaskTrigger -AtStartup; \
-         $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4 -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); \
-         foreach ($d in {list}) {{ \
-           $a = New-ScheduledTaskAction -Execute '{exe}' -Argument \"-d $d --serve --allow {sid}\"; \
-           Register-ScheduledTask -TaskName \"{TASK}-$d\" -Action $a -Trigger $t -Settings $s -User SYSTEM -RunLevel Highest -Force | Out-Null; \
-           Start-ScheduledTask -TaskName \"{TASK}-$d\" \
-         }}",
-        exe = dst.display()
-    ))?;
-    let names: Vec<String> = drives.iter().map(|d| format!("{d}:")).collect();
-    println!("installed to {} for {} and started; runs at every boot. Query with: rs <term>", dst.display(), names.join(" "));
+    if drives.is_empty() { return Err("no fixed NTFS drives found".into()); }
+    manage_services("install", &sid, &drives)?;
+    println!("installed {} Windows services in {}", drives.len(), install_dir().display());
     Ok(())
 }
 
 fn uninstall() -> Result<(), String> {
-    ps(&format!("Get-ScheduledTask -TaskName '{TASK}*' -ErrorAction SilentlyContinue | ForEach-Object {{ Stop-ScheduledTask -InputObject $_; Unregister-ScheduledTask -InputObject $_ -Confirm:$false }}; Start-Sleep 1"))?;
-    let _ = std::fs::remove_dir_all(install_dir());
-    // the service's saved indexes live in SYSTEM's profile
-    let _ = std::fs::remove_dir_all(PathBuf::from(env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\config\systemprofile\AppData\Local\rs-search"));
-    println!("uninstalled");
+    manage_services("uninstall", "", &[])?;
+    let system = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+    let snapshots = system.join(r"System32\config\systemprofile\AppData\Local").join(scm::prefix());
+    for d in 'A'..='Z' {
+        for ext in ["bin", "tmp"] {
+            let _ = fs::remove_file(snapshots.join(format!("index-{d}.{ext}")));
+        }
+    }
+    let _ = fs::remove_dir(snapshots);
+    let dir = install_dir();
+    for d in 'A'..='Z' { let _ = fs::remove_file(dir.join(format!("serve-{d}.log"))); }
+    let _ = fs::remove_file(dir.join("rs.exe"));
+    let _ = fs::remove_dir(&dir); // rs-launcher and unrelated files belong to their installer
+    println!("uninstalled Windows services and legacy indexing tasks");
     Ok(())
 }
 
@@ -739,10 +744,11 @@ fn main() {
     if cmd == Some("--serve") {
         serve_log(drive);
     }
-    if matches!(cmd, Some("--serve" | "--install" | "--uninstall" | "--bench")) {
+    if matches!(cmd, Some("--serve" | "--service" | "--install" | "--uninstall" | "--bench")) {
         let allow = args.iter().position(|a| a == "--allow").and_then(|i| args.get(i + 1)).cloned();
         let r = match cmd {
-            Some("--serve") => serve(drive, allow),
+            Some("--serve") => serve(drive, allow, |_| {}),
+            Some("--service") => scm::run(drive, allow),
             Some("--install") => install(),
             Some("--bench") => bench(drive, &args[1..]),
             _ => uninstall(),

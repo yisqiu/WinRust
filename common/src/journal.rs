@@ -9,6 +9,7 @@
 pub enum Entry {
     Reg { key: String, name: String, old: Option<(String, String)> },
     Svc { name: String, mode: String },
+    SearchScm,
 }
 
 /// Types reg.exe writes back exactly from what `reg query` printed (DWORD data is kept as decimal).
@@ -30,6 +31,7 @@ impl Entry {
                     Some(_) => None,
                 }
             }
+            Entry::SearchScm => Some("search-scm".into()),
             Entry::Svc { name, mode } => (ok(name) && !name.contains('|') && ["auto", "delayed-auto", "demand", "disabled"].contains(&mode.as_str())).then(|| format!("svc|{name}|{mode}")),
         }
     }
@@ -40,6 +42,7 @@ impl Entry {
         match f.as_slice() {
             ["reg", _, n, "-"] if !n.is_empty() => Some(Entry::Reg { key: s(1), name: s(2), old: None }),
             ["reg", _, n, ty, _] if !n.is_empty() && TYPES.contains(ty) => Some(Entry::Reg { key: s(1), name: s(2), old: Some((s(3), s(4))) }),
+            ["search-scm"] => Some(Entry::SearchScm),
             ["svc", _, _] => Some(Entry::Svc { name: s(1), mode: s(2) }).filter(|e| e.line().is_some()),
             _ => None,
         }
@@ -49,6 +52,7 @@ impl Entry {
     pub fn same(&self, o: &Entry) -> bool {
         match (self, o) {
             (Entry::Reg { key: a, name: b, .. }, Entry::Reg { key: c, name: d, .. }) => a.eq_ignore_ascii_case(c) && b.eq_ignore_ascii_case(d),
+            (Entry::SearchScm, Entry::SearchScm) => true,
             (Entry::Svc { name: a, .. }, Entry::Svc { name: b, .. }) => a.eq_ignore_ascii_case(b),
             _ => false,
         }
@@ -84,7 +88,7 @@ mod tests {
 
     #[test]
     fn lines_round_trip() {
-        for e in [reg(None), reg(Some(("REG_SZ", r#""C:\a|b.exe" /x"#))), reg(Some(("REG_DWORD", "26"))), Entry::Svc { name: "WSearch".into(), mode: "delayed-auto".into() }] {
+        for e in [Entry::SearchScm, reg(None), reg(Some(("REG_SZ", r#""C:\a|b.exe" /x"#))), reg(Some(("REG_DWORD", "26"))), Entry::Svc { name: "WSearch".into(), mode: "delayed-auto".into() }] {
             assert_eq!(Entry::parse(&e.line().unwrap()), Some(e));
         }
     }

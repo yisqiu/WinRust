@@ -55,6 +55,10 @@ impl Journal {
         writeln!(f, "{line}").and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", self.0.display()))
     }
 
+    pub(crate) fn record_search_scm(&self) -> Result<(), String> {
+        self.record(Entry::SearchScm)
+    }
+
     pub(crate) fn set_reg(&self, key: &str, name: &str, ty: &str, data: &str) -> Result<(), String> {
         self.record(Entry::Reg { key: key.into(), name: name.into(), old: reg_get(key, name) })?;
         run("reg", &["add", key, "/v", name, "/t", ty, "/d", data, "/f"])
@@ -81,6 +85,7 @@ impl Journal {
 
 fn restore(e: &Entry) -> Result<(), String> {
     match e {
+        Entry::SearchScm => with_payload(&["rs.exe"], |src| run(src.join("rs.exe").to_str().unwrap(), &["--uninstall"])),
         // the change itself may have failed: a value that is not there is already restored
         Entry::Reg { key, name, old: None } => run("reg", &["delete", key, "/v", name, "/f"]).or_else(|e| if reg_get(key, name).is_none() { Ok(()) } else { Err(e) }),
         Entry::Reg { key, name, old: Some((ty, d)) } => run("reg", &["add", key, "/v", name, "/t", ty, "/d", d, "/f"]).or_else(|e| {

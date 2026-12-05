@@ -39,6 +39,10 @@ impl Links {
         b.is_empty().then_some(Self(links, HashMap::new()))
     }
 
+    pub(super) fn set_locations(&mut self, locations: HashMap<u32, HashSet<u32>>) {
+        self.1 = locations;
+    }
+
     fn note(&mut self, dir:u32, id:u32, add:bool) {
         if add { self.1.entry(dir).or_default().insert(id); }
         else if let Some(ids) = self.1.get_mut(&dir) {
@@ -90,6 +94,10 @@ impl Index {
     }
 
     pub(super) fn rebuild_link_locations(&mut self) {
+        self.links.set_locations(self.link_location_map());
+    }
+
+    pub(super) fn link_location_map(&self) -> HashMap<u32, HashSet<u32>> {
         let mut locations = HashMap::<u32,HashSet<u32>>::new();
         for (&id, aliases) in &self.links.0 {
             let Some((p,_)) = self.get(id) else { continue; };
@@ -97,7 +105,7 @@ impl Index {
                 for d in self.chain(id,parent) { locations.entry(d).or_default().insert(id); }
             }
         }
-        self.links.1 = locations;
+        locations
     }
 
     /// Moving a directory transfers its whole total. For linked files
@@ -150,6 +158,7 @@ mod tests {
         let mut snapshot = Vec::new();
         idx.write_to(&mut snapshot,1,2).unwrap();
         let (mut idx,_,_) = Index::read_from(&snapshot).unwrap();
+        idx.rebuild_link_locations();
         idx.entry_change(26,25,"deep",USN_REASON_RENAME_NEW_NAME,true,None);
         assert_eq!(idx.sizes.usage(24),[0,0,0]);
         for id in [5,25,26] { assert_eq!(idx.sizes.usage(id),[65536,65536,1]); }
