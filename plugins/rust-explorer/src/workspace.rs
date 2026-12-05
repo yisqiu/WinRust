@@ -551,21 +551,13 @@ pub unsafe fn hydrate() {
     refresh_bars();
 }
 
-fn search_split(available: i32, minimum: i32, share: i32, search: Option<usize>) -> i32 {
-    match search {
-        Some(0) => available - minimum,
-        Some(_) => minimum,
-        None => (available * share / 1000).clamp(minimum, available - minimum),
-    }
-}
-
 pub unsafe fn layout(cw: i32, ch: i32) -> bool {
     let Some((right, chrome, pairs, caption_buttons, bars, splitters, width, share, search)) =
         with(|w| (w.right, w.chrome, w.pairs, w.caption_buttons, w.bars, w.splitters, w.width_dip, w.left_share, w.search.as_ref().map(|s| s.pane))) else { return false };
     let middle = ui::sc(width).min(cw / 3);
     let available = (cw - middle).max(0);
     let min = ui::sc(155).min(available / 2);
-    let left = search_split(available, min, share, search);
+    let left = (available * share / 1000).clamp(min, available - min);
     let x = left + middle;
     let pad = ui::sc(8);
     let fw = (cw - 2 * pad).max(0);
@@ -582,7 +574,11 @@ pub unsafe fn layout(cw: i32, ch: i32) -> bool {
     let margin = ui::sc(5);
     let top = ui::sc(ui::TITLE_H);
     let frame = |l, r| RECT { left: l, top, right: r, bottom: (split - margin).max(top) };
-    let frames = [frame(margin, left), frame(x, cw - margin)];
+    let frames = match search {
+        Some(0) => [frame(margin, cw - margin), RECT::default()],
+        Some(_) => [RECT::default(), frame(margin, cw - margin)],
+        None => [frame(margin, left), frame(x, cw - margin)],
+    };
     let old_frames = update(|w| std::mem::replace(&mut w.frames, frames)).unwrap_or_default();
     let owner = GetParent(right);
     let inset = ui::sc(5);
@@ -593,6 +589,12 @@ pub unsafe fn layout(cw: i32, ch: i32) -> bool {
     let buttons_left = cw - 3 * button_width;
     let rail_top = top + inset;
     let grip = ui::sc(6);
+    let hidden = match search {
+        Some(0) => [chrome, right, bars[0], splitters[0], splitters[1]],
+        Some(_) => [left_chrome, left_list, bars[0], splitters[0], splitters[1]],
+        None => [ptr::null_mut(); 5],
+    };
+    let search_controls = [left_chrome, left_list, chrome, right, bars[0], splitters[0], splitters[1]];
     let mut positions = Vec::with_capacity(13);
     let mut place = |h: HWND, x, y, width: i32, height: i32| {
         if h.is_null() { return; }
@@ -600,8 +602,16 @@ pub unsafe fn layout(cw: i32, ch: i32) -> bool {
         let mut former: RECT = std::mem::zeroed();
         GetWindowRect(h, &mut former);
         windows_sys::Win32::Graphics::Gdi::MapWindowPoints(ptr::null_mut(), owner, (&mut former as *mut RECT).cast(), 2);
-        if former.left != x || former.top != y || former.right - former.left != width || former.bottom - former.top != height {
-            positions.push((h, x, y, width, height));
+        let visibility = if search_controls.contains(&h) {
+            let visible = GetWindowLongW(h, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+            match (visible, hidden.contains(&h)) {
+                (true, true) => SWP_HIDEWINDOW,
+                (false, false) => SWP_SHOWWINDOW,
+                _ => 0,
+            }
+        } else { 0 };
+        if visibility != 0 || former.left != x || former.top != y || former.right - former.left != width || former.bottom - former.top != height {
+            positions.push((h, x, y, width, height, visibility));
         }
     };
     place(left_chrome, l.left + inset, l.top + inset, l.right - l.left - 2 * inset, list_top);
@@ -624,15 +634,15 @@ pub unsafe fn layout(cw: i32, ch: i32) -> bool {
         if suspend_parent { put(owner, WM_SETREDRAW, 0, 0); }
         let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_DEFERERASE;
         let mut deferred = BeginDeferWindowPos(positions.len() as i32);
-        for &(h, x, y, width, height) in &positions {
+        for &(h, x, y, width, height, visibility) in &positions {
             if deferred.is_null() { break; }
-            deferred = DeferWindowPos(deferred, h, ptr::null_mut(), x, y, width, height, flags);
+            deferred = DeferWindowPos(deferred, h, ptr::null_mut(), x, y, width, height, flags | visibility);
         }
         use windows_sys::Win32::Graphics::Gdi::{RedrawWindow, RDW_NOCHILDREN, RDW_NOERASE};
         RedrawWindow(owner, ptr::null(), ptr::null_mut(), RDW_NOERASE | RDW_NOCHILDREN);
         if deferred.is_null() || EndDeferWindowPos(deferred) == 0 {
-            for &(h, x, y, width, height) in &positions {
-                SetWindowPos(h, ptr::null_mut(), x, y, width, height, flags);
+            for &(h, x, y, width, height, visibility) in &positions {
+                SetWindowPos(h, ptr::null_mut(), x, y, width, height, flags | visibility);
             }
         }
         ui::fit_columns_for_layout(left_list, false);
