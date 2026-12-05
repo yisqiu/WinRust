@@ -860,13 +860,29 @@ unsafe fn apply_rail_style(h: HWND, key: &str, action: usize) {
     }
 }
 
-fn rail_color_key(row: usize) -> Option<String> {
-    with(|w| match w.rail_rows.get(row)? {
+fn rail_row_key(row: &RailRow) -> Option<String> {
+    match row {
         RailRow::Shortcut(id) => Some(format!("shortcut:{id}")),
         RailRow::Place(s) => Some(format!("path:{}", s.path.as_ref()?.to_string_lossy().to_lowercase())),
         RailRow::History(_) => Some("history".into()),
         RailRow::Parent => Some("parent".into()),
-    }).flatten()
+    }
+}
+
+fn rail_color_key(row: usize) -> Option<String> {
+    with(|w| w.rail_rows.get(row).and_then(rail_row_key)).flatten()
+}
+
+fn rail_order_key(group: u64) -> String { format!("rail-order:{group}") }
+
+fn reorder_rail_keys(keys: &mut Vec<String>, from: usize, target: Option<usize>, after: bool) -> bool {
+    if from >= keys.len() || target == Some(from) { return false; }
+    let insert = target.map_or(keys.len(), |i| i + usize::from(after));
+    let insert = insert - usize::from(from < insert);
+    if insert == from { return false; }
+    let key = keys.remove(from);
+    keys.insert(insert.min(keys.len()), key);
+    true
 }
 
 pub unsafe fn style_rail() {
@@ -1548,13 +1564,16 @@ fn rail_place(path: PathBuf, name: String) -> RailRow {
 }
 
 unsafe fn refresh_rail() {
-    let Some((list, items)) = with(|w| {
+    let Some((list, mut items, group)) = with(|w| {
         let mut items = vec![rail_place(PathBuf::from(THIS_PC), "此电脑".into()), RailRow::History(pref("rail-label:history").unwrap_or_else(|| "访问历史".into()))];
         items.extend(w.drives.iter().map(|p| rail_place(p.clone(), p.to_string_lossy().trim_end_matches('\\').to_owned())));
         if w.group[0] != 0 { items.push(RailRow::Parent); }
         items.extend(w.visible[0].iter().copied().filter(|id| *id != 0).map(RailRow::Shortcut));
-        (w.bars[0], items)
+        (w.bars[0], items, w.group[0])
     }) else { return };
+    let order = pref(&rail_order_key(group)).unwrap_or_default();
+    let order: std::collections::HashMap<_, _> = order.lines().enumerate().map(|(i, key)| (key, i)).collect();
+    items.sort_by_cached_key(|row| rail_row_key(row).and_then(|key| order.get(key.as_str()).copied()).unwrap_or(usize::MAX));
     let top = put(list, LVM_GETTOPINDEX, 0, 0).max(0);
     let mut old_rect = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
     put(list, LVM_GETITEMRECT, 0, &mut old_rect as *mut _ as isize);
@@ -2418,7 +2437,7 @@ pub unsafe fn notify(h: HWND, hdr: &NMHDR, lp: LPARAM) -> Option<LRESULT> {
         LVN_BEGINDRAG => {
             let hit = &*(lp as *const NMLISTVIEW);
             if let Some(s) = shelf {
-                if shortcut(s, hit.iItem as usize).is_some() {
+                if (s == 0 && rail_color_key(hit.iItem as usize).is_some()) || shortcut(s, hit.iItem as usize).is_some() {
                     update(|w| w.drag = Some((s, hit.iItem as usize)));
                     SetCapture(h);
                 }
@@ -2454,9 +2473,17 @@ unsafe fn hit_shelf(target: HWND, shelf: usize, screen: POINT) -> (Option<usize>
 }
 
 unsafe fn reorder_at(h: HWND, shelf: usize, row: usize, pt: POINT) {
-    let Some(entry) = shortcut(shelf, row) else { return };
     let target = WindowFromPoint(pt);
     let Some(dest) = shelf_of(target) else { return };
+    if shelf == 0 && dest == 0 {
+        let (target_row, after) = hit_shelf(target, shelf, pt);
+        let Some((mut keys, group)) = with(|w| (w.rail_rows.iter().filter_map(rail_row_key).collect(), w.group[0])) else { return };
+        if reorder_rail_keys(&mut keys, row, target_row, after) && save_pref(h, &rail_order_key(group), &keys.join("\n")) {
+            refresh_rail();
+        }
+        return;
+    }
+    let Some(entry) = shortcut(shelf, row) else { return };
     if shelf != dest {
         if let Some(path) = entry.path { add_items(h, dest, &[path], false, None); }
         return;
@@ -2641,4 +2668,19 @@ fn favorite_insert_accepts_centers_gaps_and_wrapped_rows() {
     assert_eq!(favorite_insert(&rects, 2, 40), (Some(2), false));
     assert_eq!(favorite_insert(&rects, 90, 40), (Some(3), true));
     assert_eq!(favorite_insert(&rects, 2, 65), (None, true));
+}
+
+#[cfg(test)]
+mod rail_order_tests {
+    use super::reorder_rail_keys;
+
+    #[test]
+    fn history_can_move_below_drives_and_back() {
+        let mut keys = ["pc", "history", "C:", "D:"].map(String::from).to_vec();
+        assert!(reorder_rail_keys(&mut keys, 1, Some(3), true));
+        assert_eq!(keys, ["pc", "C:", "D:", "history"]);
+        assert!(reorder_rail_keys(&mut keys, 3, Some(0), true));
+        assert_eq!(keys, ["pc", "history", "C:", "D:"]);
+        assert!(!reorder_rail_keys(&mut keys, 1, Some(2), false));
+    }
 }
