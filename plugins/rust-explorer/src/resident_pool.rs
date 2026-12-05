@@ -32,11 +32,33 @@ static POOL: Mutex<Pool> = Mutex::new(Pool {
 });
 
 pub fn endpoint() -> HWND {
-    unsafe { FindWindowExW(HWND_MESSAGE, ptr::null_mut(), w(CLASS).as_ptr(), ptr::null()) }
+    unsafe { FindWindowExW(HWND_MESSAGE, ptr::null_mut(), profile_object_name(CLASS).as_ptr(), ptr::null()) }
 }
 
 unsafe fn dispatch(pool: &mut Pool) {
     unsafe {
+        // The first leased window may still be loading and not yet visible. Requests
+        // posted to its UI thread run after its initial WM_RESIDENT_OPEN.
+        if !pool.pending.is_empty() && !multi_marker().exists() {
+            let visible = visible_browser();
+            let target = if !visible.is_null() { visible } else {
+                pool.active.last().copied().unwrap_or_default() as HWND
+            };
+            if !target.is_null() {
+                let mut pid = 0;
+                GetWindowThreadProcessId(target, &mut pid);
+                AllowSetForegroundWindow(pid);
+                let request = pool.pending.pop_front().unwrap();
+                if pid != std::process::id() {
+                    if send_resident(target, TAB_MAGIC, &mut request.encode_utf16().collect::<Vec<_>>()) { return; }
+                    pool.pending.push_front(request);
+                } else {
+                    let request = Box::into_raw(Box::new(request));
+                    if PostMessageW(target, WM_TAB, request as usize, 0) != 0 { return; }
+                    pool.pending.push_front(*Box::from_raw(request));
+                }
+            }
+        }
         let Some((window, request)) = pool.claim() else { return; };
         let request = Box::into_raw(Box::new(request));
         if PostMessageW(window as HWND, WM_RESIDENT_OPEN, request as usize, 0) != 0 {
@@ -97,12 +119,6 @@ unsafe extern "system" fn dispatcher(window: HWND, message: u32, wp: usize, lp: 
                 let data = &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
                 let mut pool = POOL.lock().unwrap();
                 let request = match data.dwData {
-                    ACTIVATE_MAGIC => {
-                        if let Some(&active) = pool.active.last() {
-                            return (PostMessageW(active as HWND, WM_RESIDENT_OPEN, 0, 0) != 0) as isize;
-                        }
-                        "C:\\\0\0".to_string()
-                    }
                     RESIDENT_MAGIC if !data.lpData.is_null() && data.cbData <= 256 * 1024 => {
                         let bytes = std::slice::from_raw_parts(data.lpData.cast::<u8>(), data.cbData as usize);
                         let Some(request) = receive_resident_path(bytes) else { return 0; };
@@ -142,13 +158,13 @@ pub unsafe fn run(instance: HINSTANCE) {
             Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
             System::Threading::CreateMutexW,
         };
-        let mutex = CreateMutexW(ptr::null(), 0, w(r"Local\WinRust.Explorer.Resident").as_ptr());
+        let mutex = CreateMutexW(ptr::null(), 0, profile_object_name(r"Local\WinRust.Explorer.Resident").as_ptr());
         if mutex.is_null() { return; }
         if GetLastError() == ERROR_ALREADY_EXISTS {
             CloseHandle(mutex);
             return;
         }
-        let class = w(CLASS);
+        let class = profile_object_name(CLASS);
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(dispatcher), hInstance: instance, lpszClassName: class.as_ptr(),
             ..std::mem::zeroed()

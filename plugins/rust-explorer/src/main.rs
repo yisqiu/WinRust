@@ -341,11 +341,9 @@ fn start_initial_panes(h: HWND, left: PathBuf, right: PathBuf, pick: Option<Stri
 }
 
 const WM_TAB: u32 = WM_APP + 10; // wp = Box<String>: "folder\0file to select" from another rust-explorer that gave way to this window
-const ACTIVATE_MAGIC: usize = 0x5258_5241;
 const RESIDENT_MAGIC: usize = 0x5258_5253;
 const WM_RESIDENT_OPEN: u32 = WM_APP + 64;
 thread_local! { static RESTART_RESIDENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-const RESIDENT_PROPERTY: &str = "WinRust.Explorer.Resident.v2";
 static RESIDENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const TAB_MAGIC: usize = 0x5258_5441; // WM_COPYDATA's dwData for it
@@ -404,8 +402,8 @@ thread_local! {
 fn flip_marker(k: &Path) {
     if k.exists() { let _ = fs::remove_file(k); } else { if let Some(d) = k.parent() { let _ = fs::create_dir_all(d); } let _ = fs::write(k, "1"); }
 }
-/// One window, every folder a tab of it (#313).
-fn single_marker() -> PathBuf { mixed_marker().with_file_name("single-window") }
+/// Multiple windows are opt-in; the switch is shared with the resident.
+fn multi_marker() -> PathBuf { mixed_marker().with_file_name("multi-window") }
 fn mixed_marker() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join("rust-explorer").join("folders-mixed") }
 fn group_marker() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\group-by-date") }
 fn group_on() -> bool { !desk() && ST.with(|p| p.try_borrow().is_ok_and(|p| !p.thumbs)) && group_marker().exists() }
@@ -848,7 +846,7 @@ unsafe fn bg_menu(h: HWND) {
         // the same switch as Ctrl+H, here because nobody finds the shortcut (#264)
         menu::item(m, 16, "\u{E7B3}", t!("Скрытые элементы", "Hidden items", ja: "隠しファイル", pt: "Itens ocultos", zh: "隐藏的项目"), SHOW_HIDDEN.load(Relaxed));
         menu::item(m, 13, "\u{E81C}", t!("Группировать по дате", "Group by date", ja: "日付でグループ化", pt: "Agrupar por data", zh: "按日期分组"), group_on());
-        menu::item(m, 32, "\u{E737}", t!("Все папки в одном окне", "All folders in one window", ja: "すべてのフォルダーを 1 つのウィンドウで", pt: "Todas as pastas em uma janela", zh: "所有文件夹使用同一窗口"), single_marker().exists());
+        menu::item(m, 32, "\u{E737}", t!("Разрешить несколько окон", "Allow multiple instances", ja: "複数のインスタンスを許可", pt: "Permitir várias instâncias", zh: "允许多实例"), multi_marker().exists());
     } else {
         menu::item(m, 8, "\u{E8D2}", t!("Упорядочить значки по имени", "Sort icons by name", ja: "名前順にアイコンを並べ替え", pt: "Classificar ícones por nome", zh: "按名称排列图标"), false);
         menu::item(m, 9, "\u{E787}", t!("Упорядочить значки по дате", "Sort icons by date", ja: "日付順にアイコンを並べ替え", pt: "Classificar ícones por data", zh: "按日期排列图标"), false);
@@ -884,7 +882,7 @@ unsafe fn bg_menu(h: HWND) {
         15 => flip_marker(&preview::off_marker()),
         18 => open_term(&dir),
         19 => open_code(&dir),
-        32 => flip_marker(&single_marker()),
+        32 => flip_marker(&multi_marker()),
         40..=43 => { // keep saved icon positions, mapped to the new grid
             let size = [75, 85, 100, 125][id as usize - 40];
             let k = desktop_scale_file();
@@ -943,45 +941,46 @@ fn parse_tab(s: &str) -> Option<(PathBuf, Option<String>)> {
     (!dir.is_empty()).then(|| (dir.into(), (!name.is_empty()).then(|| name.to_string())))
 }
 
-/// Hands this start's folder to the open window as a new tab; false = there is none, or it does not answer.
-fn give_to_open_window() -> bool {
-    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
-    let (dir, name) = start_target();
-    let dir = if sh::is_portable(&dir) { dir } else { std::path::absolute(&dir).unwrap_or(dir) };
-    let text = w(&format!("{}\0{}", dir.display(), name.unwrap_or_default()));
-    unsafe {
-        let open = FindWindowW(w("RustExplorer").as_ptr(), ptr::null());
-        if open.is_null() { return false; }
-        let mut pid = 0;
-        GetWindowThreadProcessId(open, &mut pid);
-        AllowSetForegroundWindow(pid);
-        let c = COPYDATASTRUCT { dwData: TAB_MAGIC, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _ };
-        let mut r = 0usize;
-        SendMessageTimeoutW(open, WM_COPYDATA, 0, &c as *const _ as isize, SMTO_ABORTIFHUNG, 3000, &mut r) != 0 && r == 1
-    }
+// Scope window discovery to the settings directory (including isolated QA profiles).
+fn profile_object_name(base: &str) -> Vec<u16> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    static PROFILE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let key = PROFILE.get_or_init(|| {
+        let mut hash = DefaultHasher::new();
+        multi_marker().hash(&mut hash);
+        hash.finish()
+    });
+    w(&format!("{base}.{key:016x}"))
 }
 
-// Find the independent dispatcher, with fallback for a previous installed resident.
-fn resident_window() -> HWND {
-    let dispatcher = resident_pool::endpoint();
-    if !dispatcher.is_null() { return dispatcher; }
+fn visible_browser() -> HWND {
     unsafe {
-        let mut after = ptr::null_mut();
         let class = w("RustExplorer");
-        let marker = w(RESIDENT_PROPERTY);
+        let marker = profile_object_name("WinRust.Explorer.Browser");
+        let mut window = ptr::null_mut();
         loop {
-            after = FindWindowExW(ptr::null_mut(), after, class.as_ptr(), ptr::null());
-            if after.is_null() || !GetPropW(after, marker.as_ptr()).is_null() { return after; }
+            window = FindWindowExW(ptr::null_mut(), window, class.as_ptr(), ptr::null());
+            if window.is_null() || (IsWindowVisible(window) != 0 && !GetPropW(window, marker.as_ptr()).is_null()) {
+                return window;
+            }
         }
     }
 }
 
+fn give_to_open_window(text: &mut [u16]) -> bool {
+    if multi_marker().exists() { return false; }
+    let window = visible_browser();
+    !window.is_null() && send_resident(window, TAB_MAGIC, text)
+}
+
+fn resident_window() -> HWND { resident_pool::endpoint() }
+
 /// Shell folder arguments arrive as absolute paths. Forward the path without probing the filesystem.
 fn wake_resident_path(path: &Path, activate: bool) -> bool {
+    let mut wire = resident_wire_path(if activate { Path::new(r"C:\") } else { path });
+    if give_to_open_window(&mut wire) { return true; }
     let h = resident_window();
-    if h.is_null() { return false; }
-    let mut path = resident_wire_path(path);
-    send_resident(h, if activate { ACTIVATE_MAGIC } else { RESIDENT_MAGIC }, &mut path)
+    !h.is_null() && send_resident(h, RESIDENT_MAGIC, &mut wire)
 }
 
 fn resident_wire_path(path: &Path) -> Vec<u16> {
@@ -1022,11 +1021,12 @@ fn send_resident(h: HWND, magic: usize, text: &mut [u16]) -> bool {
 }
 
 fn wake_resident() -> bool {
-    let h = resident_window();
-    if h.is_null() { return false; }
     let (dir, pick) = start_target();
-    let dir = std::path::absolute(&dir).unwrap_or(dir);
-    send_resident(h, RESIDENT_MAGIC, &mut w(&format!("{}\0{}", dir.display(), pick.unwrap_or_default())))
+    let dir = if sh::is_portable(&dir) { dir } else { std::path::absolute(&dir).unwrap_or(dir) };
+    let mut wire = w(&format!("{}\0{}", dir.display(), pick.unwrap_or_default()));
+    if give_to_open_window(&mut wire) { return true; }
+    let h = resident_window();
+    !h.is_null() && send_resident(h, RESIDENT_MAGIC, &mut wire)
 }
 
 /// Another app asked the shell to show `p` in a folder window (SHOpenFolderAndSelectItems): open its folder here, select it, come to front.
@@ -2580,19 +2580,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_COPYDATA if !desk() => {
                 let c = &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
-                let request = match c.dwData {
-                    TAB_MAGIC => WM_TAB,
-                    ACTIVATE_MAGIC if RESIDENT.load(Relaxed) => {
-                        return (PostMessageW(h, WM_RESIDENT_OPEN, 0, 0) != 0) as isize;
-                    }
-                    RESIDENT_MAGIC if RESIDENT.load(Relaxed) && IsWindowVisible(h) == 0 => WM_RESIDENT_OPEN,
-                    _ => return 0,
-                };
-                if c.lpData.is_null() || c.cbData > 256 * 1024 { return 0; }
+                if c.dwData != TAB_MAGIC || c.lpData.is_null() || c.cbData > 256 * 1024 { return 0; }
                 let s: Vec<u16> = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize).chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
                 // later: a slow folder must not hold up the sender
                 let payload = Box::into_raw(Box::new(String::from_utf16_lossy(&s)));
-                if PostMessageW(h, request, payload as usize, 0) == 0 {
+                if PostMessageW(h, WM_TAB, payload as usize, 0) == 0 {
                     drop(Box::from_raw(payload));
                     return 0;
                 }
@@ -2600,11 +2592,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_RESIDENT_OPEN => {
                 let started = std::time::Instant::now();
-                if wp == 0 {
-                    ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
-                    SetForegroundWindow(h);
-                    return 0;
-                }
                 let request = Box::from_raw(wp as *mut String);
                 if let Some((dir, pick)) = parse_tab(request.strip_suffix('\0').unwrap_or(&request)) {
                     let parsed = started.elapsed();
@@ -2645,11 +2632,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_TAB => {
                 let s = Box::from_raw(wp as *mut String);
                 if let Some((dir, name)) = parse_tab(s.strip_suffix('\0').unwrap_or(&s)) {
+                    if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
+                    SetForegroundWindow(h);
                     tab_new();
                     load(h, dir);
                     if let Some(n) = name { select_row(&n); }
-                    if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
-                    SetForegroundWindow(h);
                 }
                 0
             }
@@ -3098,7 +3085,6 @@ fn main() {
     } else if !bin && env::args().nth(1).as_deref() != Some("--desktop")
         && !shell_request && !env::args().any(|arg| arg == "--right") && wake_resident() { return; }
     workspace_config::migrate();
-    if !resident && !bin && env::args().nth(1).as_deref() != Some("--desktop") && !env::args().any(|arg| arg == "--right") && single_marker().exists() && give_to_open_window() { return; }
     sh::init();
     unsafe {
         SetProcessDPIAware(); // sharp text at any scaling; every size below goes through ui::sc
@@ -3149,6 +3135,7 @@ unsafe fn create_browser_window() -> HWND {
         CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1000), ui::sc(660), ptr::null_mut(), ptr::null_mut(),
         GetModuleHandleW(ptr::null()), ptr::null());
     if !window.is_null() {
+        SetPropW(window, profile_object_name("WinRust.Explorer.Browser").as_ptr(), 1 as _);
         // Overlapped windows acquire a caption at creation; remove it before the first show.
         let style = GetWindowLongPtrW(window, GWL_STYLE);
         SetWindowLongPtrW(window, GWL_STYLE, style & !(WS_CAPTION as isize));
