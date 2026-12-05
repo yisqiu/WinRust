@@ -2448,7 +2448,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     watch_desktop(h as isize);
                     SetTimer(h, 7, 2000, None); // live wallpaper on / off (desk::check_live)
                 } else {
-                    put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_INFOTIP as usize, LVS_EX_INFOTIP as isize);
                     let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 0, 16);
                     put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
                     put(list, LVM_SETICONSPACING, 0, ((THUMB as isize + 34) << 16) | (THUMB as isize + 24));
@@ -2536,12 +2535,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     place_desk_list(list);
                     desk::size_workerw(cw, ch);
                 } else {
-                    if !workspace::layout(cw, ch) { ui::layout_children(cw, ch); }
-                    InvalidateRect(h, ptr::null(), 0);
+                    if !workspace::layout(cw, ch) {
+                        ui::layout_children(cw, ch);
+                        InvalidateRect(h, ptr::null(), 0);
+                    }
                 }
                 0
             }
             WM_PAINT if !desk() => { ui::paint_status(h); 0 }
+            WM_NCDESTROY if !desk() => {
+                ui::release_frame_buffer();
+                DefWindowProcW(h, m, wp, lp)
+            }
             WM_COPYDATA if !desk() => {
                 let c = &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
                 let request = match c.dwData {
@@ -2648,6 +2653,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }),
             // WM_DEVICECHANGE: a drive came or went (device tree changed, arrival, removal): the pane lists them (#186)
             0x0219 if !desk() && matches!(wp, 0x0007 | 0x8000 | 0x8004) => { ui::nav_refresh(); workspace::drives_changed(h); 1 }
+            WM_SYNCPAINT if !desk() && workspace::dragging_splitter() => 0,
+            WM_ERASEBKGND if !desk() => {
+                #[cfg(debug_assertions)] ui::name_qa("split-erase", 0);
+                1
+            }
             WM_ERASEBKGND if desk() && desk::erase(wp as _, h) => 1,
             WM_WINDOWPOSCHANGING if desk() => { // the desktop never rises above other windows
                 let wp = &mut *(lp as *mut WINDOWPOS);
@@ -2684,21 +2694,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             let start = usize::try_from(f.iStart).unwrap_or(0);
                             (0..len).map(|k| (start + k) % len).find(|&i| !st.rows[i].hdr && st.rows[i].name.to_lowercase().starts_with(&q)).map_or(-1, |i| i as isize)
                         });
-                    }
-                    LVN_GETINFOTIPW if nm.hwndFrom == list && !desk() => {
-                        let tip = &*(lp as *const NMLVGETINFOTIPW);
-                        let value = ST.with(|p| {
-                            let p = p.try_borrow().ok()?;
-                            let r = p.rows.get(usize::try_from(tip.iItem).ok()?)?;
-                            if !r.dir || r.hdr { return None; }
-                            folder_sizes::details(&p.dir.join(&r.name), r.time)
-                        });
-                        if let Some(value) = value && tip.cchTextMax > 0 && !tip.pszText.is_null() {
-                            let text = w(&value);
-                            let length = (text.len() - 1).min(tip.cchTextMax as usize - 1);
-                            ptr::copy_nonoverlapping(text.as_ptr(), tip.pszText, length);
-                            *tip.pszText.add(length) = 0;
-                        }
                     }
                     LVN_GETDISPINFOW => {
                         let it = &mut (*(lp as *mut NMLVDISPINFOW)).item;
@@ -3071,7 +3066,7 @@ fn main() {
         let desktop = env::args().nth(1).as_deref() == Some("--desktop");
         // desktop without a wallpaper file shows black, not window white
         // desktop: COLOR_BACKGROUND, the user's solid colour when there is no picture, never black (#108, #111)
-        let bg = if desktop { windows_sys::Win32::Graphics::Gdi::GetSysColorBrush(1) as _ } else { windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(ui::pal().bg) };
+        let bg = if desktop { windows_sys::Win32::Graphics::Gdi::GetSysColorBrush(1) as _ } else { ptr::null_mut() };
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ui::proc), hInstance: inst, lpszClassName: w("RxChrome").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(ui::nav_proc), hInstance: inst, lpszClassName: w("RxNav").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: cls.as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), hIcon: LoadIconW(inst, 1 as _), hbrBackground: bg, ..std::mem::zeroed() });

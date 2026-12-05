@@ -115,15 +115,21 @@ unsafe extern "system" fn rail_mouse(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _:
             hit.pt.y = (lp >> 16) as i16 as i32;
             usize::try_from(put(h, LVM_HITTEST, 0, &mut hit as *mut _ as isize)).ok()
         } else { None };
-        if update(|w| std::mem::replace(&mut w.rail_hot, hot)).is_some_and(|old| old != hot) {
-            if hot.is_some() {
+        if let Some(old) = update(|w| std::mem::replace(&mut w.rail_hot, hot)).filter(|old| *old != hot) {
+            ui::hide_name_tail(h);
+            if old.is_none() && hot.is_some() {
                 let mut event = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 TrackMouseEvent(&mut event);
             }
-            InvalidateRect(h, ptr::null(), 0);
+            for row in old.into_iter().chain(hot) {
+                let mut rect: RECT = std::mem::zeroed();
+                if put(h, LVM_GETITEMRECT, row, &mut rect as *mut _ as isize) != 0 { InvalidateRect(h, &rect, 0); }
+            }
+            windows_sys::Win32::Graphics::Gdi::UpdateWindow(h);
         }
     }
+    if matches!(m, WM_NCDESTROY | WM_MOUSEWHEEL | WM_VSCROLL | WM_SIZE) { ui::hide_name_tail(h); }
     let result = DefSubclassProc(h, m, wp, lp);
     if matches!(m, WM_SIZE | WM_STYLECHANGED | WM_DPICHANGED | WM_DPICHANGED_AFTERPARENT |
         WM_VSCROLL | WM_HSCROLL | WM_MOUSEWHEEL | WM_SETFONT | WM_SETREDRAW |
@@ -231,7 +237,26 @@ unsafe extern "system" fn pairs_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
     0
 }
 
-thread_local! { static RESIZE_QUEUED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+const SPLIT_LAYOUT_TIMER: usize = 31;
+thread_local! {
+    static SPLIT_INTERVAL: std::cell::Cell<u32> = const { std::cell::Cell::new(17) };
+    static RESIZE_QUEUED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+unsafe fn frame_interval(hwnd: HWND) -> u32 {
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow};
+    let mut monitor: MONITORINFOEXW = std::mem::zeroed();
+    monitor.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut mode: DEVMODEW = std::mem::zeroed();
+    mode.dmSize = size_of::<DEVMODEW>() as u16;
+    if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor.monitorInfo) != 0
+        && EnumDisplaySettingsW(monitor.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0
+        && (30..=360).contains(&mode.dmDisplayFrequency) {
+        return 1000u32.div_ceil(mode.dmDisplayFrequency);
+    }
+    17
+}
 
 unsafe extern "system" fn splitter(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let owner = GetParent(h);
@@ -263,14 +288,16 @@ unsafe extern "system" fn splitter(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let mut p: POINT = std::mem::zeroed();
             if GetCursorPos(&mut p) != 0 {
                 update(|w| w.resizing = Some((p.x, w.width_dip, w.left_share, wp & 4 != 0)));
+                SPLIT_INTERVAL.set(frame_interval(owner));
                 SetCapture(h);
                 InvalidateRect(h, ptr::null(), 0);
             }
             0
         }
-        WM_APP => {
-            RESIZE_QUEUED.with(|queued| queued.set(false));
-            relayout(owner);
+        WM_TIMER if wp == SPLIT_LAYOUT_TIMER => {
+            KillTimer(h, SPLIT_LAYOUT_TIMER);
+            RESIZE_QUEUED.set(false);
+            if GetCapture() == h { relayout(owner); }
             0
         }
         WM_MOUSEMOVE if GetCapture() == h => {
@@ -294,7 +321,7 @@ unsafe extern "system" fn splitter(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                         }
                     });
                     if changed == Some(true) && !RESIZE_QUEUED.replace(true) {
-                        if PostMessageW(h, WM_APP, 0, 0) == 0 {
+                        if SetTimer(h, SPLIT_LAYOUT_TIMER, SPLIT_INTERVAL.get(), None) == 0 {
                             RESIZE_QUEUED.set(false);
                             relayout(owner);
                         }
@@ -310,15 +337,24 @@ unsafe extern "system" fn splitter(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             0
         }
         WM_LBUTTONUP if GetCapture() == h => {
+            KillTimer(h, SPLIT_LAYOUT_TIMER);
+            RESIZE_QUEUED.set(false);
             update(|w| w.resizing = None);
             ReleaseCapture();
+            relayout(owner);
             if let Some((width, share)) = with(|w| (w.width_dip, w.left_share)) {
                 save_pref(owner, "rail-width.txt", &width.to_string());
                 save_pref(owner, "pane-share", &share.to_string());
             }
             0
         }
-        WM_CAPTURECHANGED => { update(|w| w.resizing = None); InvalidateRect(h, ptr::null(), 0); 0 }
+        WM_CAPTURECHANGED => {
+            KillTimer(h, SPLIT_LAYOUT_TIMER);
+            RESIZE_QUEUED.set(false);
+            if update(|w| w.resizing.take()).flatten().is_some() { relayout(owner); }
+            InvalidateRect(h, ptr::null(), 0);
+            0
+        }
         _ => DefWindowProcW(h, msg, wp, lp),
     }
 }
@@ -342,11 +378,14 @@ pub unsafe fn double_click_frame(h: HWND, lp: LPARAM) -> bool {
     on_frame
 }
 
+pub(crate) fn dragging_splitter() -> bool {
+    with(|w| w.resizing.is_some()).unwrap_or(false)
+}
+
 pub unsafe fn relayout(h: HWND) {
     let mut r: RECT = std::mem::zeroed();
     if GetClientRect(h, &mut r) != 0 {
         layout(r.right, r.bottom);
-        InvalidateRect(h, ptr::null(), 0);
     }
 }
 
@@ -417,7 +456,7 @@ unsafe fn child(parent: HWND, class: &str, label: &str, style: u32, id: usize) -
 
 pub unsafe fn init(h: HWND) {
     let right = child(h, "SysListView32", "", WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHAREIMAGELISTS | LVS_EDITLABELS, 0);
-    put(right, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP) as isize);
+    put(right, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
     col(right, 0, "名称", ui::sc(270), false);
     col(right, 1, "修改日期", ui::sc(100), false);
     col(right, 2, "类型", 0, false);
@@ -426,7 +465,7 @@ pub unsafe fn init(h: HWND) {
     let left = ST.with_borrow(|st| st.list);
     put(right, LVM_SETIMAGELIST, LVSIL_SMALL as usize, put(left, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0));
     let middle = child(h, "SysListView32", "", WS_TABSTOP | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_EDITLABELS, 0);
-    let rail_styles = LVS_EX_INFOTIP | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
+    let rail_styles = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
     put(middle, LVM_SETEXTENDEDLISTVIEWSTYLE, rail_styles as usize, rail_styles as isize);
     SetWindowTheme(middle, w("DarkMode_Explorer").as_ptr(), ptr::null());
     SetWindowSubclass(middle, Some(rail_mouse), 3, 0);
@@ -441,6 +480,9 @@ pub unsafe fn init(h: HWND) {
     RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(splitter), hInstance: GetModuleHandleW(ptr::null()),
         lpszClassName: name.as_ptr(), hCursor: LoadCursorW(ptr::null_mut(), IDC_SIZEWE), ..std::mem::zeroed() });
     let splitters = [child(h, "RxSplit", "", 0, 0), child(h, "RxSplit", "", 0, 0)];
+    for grip in splitters {
+        SetWindowPos(grip, HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+    }
     let rail_text = pref("rail-text.txt").and_then(|s| s.trim().parse::<usize>().ok()).filter(|v| *v < 3).unwrap_or(0);
     let rail_icon = pref("rail-icon.txt").and_then(|s| s.trim().parse::<i32>().ok())
         .filter(|n| matches!(n, 16 | 32)).unwrap_or(16);
@@ -526,40 +568,79 @@ pub unsafe fn layout(cw: i32, ch: i32) -> bool {
     let top = ui::sc(ui::TITLE_H);
     let frame = |l, r| RECT { left: l, top, right: r, bottom: (split - margin).max(top) };
     let frames = [frame(margin, left), frame(x, cw - margin)];
-    update(|w| w.frames = frames);
+    let old_frames = update(|w| std::mem::replace(&mut w.frames, frames)).unwrap_or_default();
+    let owner = GetParent(right);
     let inset = ui::sc(5);
     let l = frames[0];
-    ui::layout_children_at(l.left + inset, l.top + inset,
-        l.right - l.left - 2 * inset, l.bottom - l.top - 2 * inset, false);
-    let move_to = |h, x, y, w: i32, ht: i32| { SetWindowPos(h, ptr::null_mut(), x, y, w.max(0), ht.max(0), SWP_NOZORDER | SWP_NOACTIVATE); };
+    let r = frames[1];
+    let (left_chrome, left_list) = ST.with_borrow(|st| (st.tab, st.list));
     let button_width = ui::sc(44);
     let buttons_left = cw - 3 * button_width;
-    move_to(pairs, margin, 0, buttons_left - margin - ui::sc(36), top);
-    for (i, button) in caption_buttons.into_iter().enumerate() {
-        move_to(button, buttons_left + i as i32 * button_width, 0, button_width, top);
-    }
-    let r = frames[1];
-    move_to(chrome, r.left + inset, r.top + inset, r.right - r.left - 2 * inset, list_top);
-    ui::place_edit(chrome);
-    move_to(right, r.left + inset, r.top + inset + list_top, r.right - r.left - 2 * inset,
-        r.bottom - r.top - 2 * inset - list_top);
-    ui::fit_columns(right);
     let rail_top = top + inset;
     let grip = ui::sc(6);
-    let dragging = with(|w| w.resizing.is_some()).unwrap_or(false);
-    let rail_flags = SWP_NOZORDER | SWP_NOACTIVATE | if dragging { 0 } else { SWP_NOCOPYBITS };
-    SetWindowPos(bars[0], ptr::null_mut(), left + grip, rail_top, (middle - 2 * grip).max(0), (split - rail_top).max(0), rail_flags);
-    use windows_sys::Win32::Graphics::Gdi::{RedrawWindow, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW};
-    if dragging {
-        InvalidateRect(bars[0], ptr::null(), 0);
-    } else {
-        RedrawWindow(bars[0], ptr::null(), ptr::null_mut(), RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW);
+    let mut positions = Vec::with_capacity(13);
+    let mut place = |h: HWND, x, y, width: i32, height: i32| {
+        if h.is_null() { return; }
+        let (width, height) = (width.max(0), height.max(0));
+        let mut former: RECT = std::mem::zeroed();
+        GetWindowRect(h, &mut former);
+        windows_sys::Win32::Graphics::Gdi::MapWindowPoints(ptr::null_mut(), owner, (&mut former as *mut RECT).cast(), 2);
+        if former.left != x || former.top != y || former.right - former.left != width || former.bottom - former.top != height {
+            positions.push((h, x, y, width, height));
+        }
+    };
+    place(left_chrome, l.left + inset, l.top + inset, l.right - l.left - 2 * inset, list_top);
+    place(left_list, l.left + inset, l.top + inset + list_top, l.right - l.left - 2 * inset, l.bottom - l.top - 2 * inset - list_top);
+    place(ui::nav_wnd(), l.left + inset, l.top + inset + list_top, 0, 0);
+    place(pairs, margin, 0, buttons_left - margin - ui::sc(36), top);
+    for (i, button) in caption_buttons.into_iter().enumerate() {
+        place(button, buttons_left + i as i32 * button_width, 0, button_width, top);
     }
+    place(chrome, r.left + inset, r.top + inset, r.right - r.left - 2 * inset, list_top);
+    place(right, r.left + inset, r.top + inset + list_top, r.right - r.left - 2 * inset, r.bottom - r.top - 2 * inset - list_top);
+    place(bars[0], left + grip, rail_top, middle - 2 * grip, split - rail_top);
     for (grip_hwnd, px) in splitters.into_iter().zip([left, x - grip]) {
-        SetWindowPos(grip_hwnd, HWND_TOP, px, top + ui::sc(10), grip, (split - top - margin - ui::sc(20)).max(0), SWP_NOACTIVATE);
+        place(grip_hwnd, px, top + ui::sc(10), grip, split - top - margin - ui::sc(20));
     }
-    move_to(bars[1], pad, split, fw, foot);
-    InvalidateRect(bars[1], ptr::null(), 1);
+    place(bars[1], pad, split, fw, foot);
+    if !positions.is_empty() {
+        #[cfg(debug_assertions)] ui::name_qa("split-layout", positions.len());
+        let suspend_parent = dragging_splitter() && IsWindowVisible(owner) != 0;
+        if suspend_parent { put(owner, WM_SETREDRAW, 0, 0); }
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_DEFERERASE;
+        let mut deferred = BeginDeferWindowPos(positions.len() as i32);
+        for &(h, x, y, width, height) in &positions {
+            if deferred.is_null() { break; }
+            deferred = DeferWindowPos(deferred, h, ptr::null_mut(), x, y, width, height, flags);
+        }
+        use windows_sys::Win32::Graphics::Gdi::{RedrawWindow, RDW_NOCHILDREN, RDW_NOERASE};
+        RedrawWindow(owner, ptr::null(), ptr::null_mut(), RDW_NOERASE | RDW_NOCHILDREN);
+        if deferred.is_null() || EndDeferWindowPos(deferred) == 0 {
+            for &(h, x, y, width, height) in &positions {
+                SetWindowPos(h, ptr::null_mut(), x, y, width, height, flags);
+            }
+        }
+        ui::fit_columns_for_layout(left_list, false);
+        ui::fit_columns_for_layout(right, false);
+        if suspend_parent { put(owner, WM_SETREDRAW, 1, 0); }
+        for &(h, ..) in &positions {
+            use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_INVALIDATE};
+            RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
+        }
+    }
+    let (old_left, old_right) = (old_frames[0], old_frames[1]);
+    if old_right.right != r.right || old_right.bottom != r.bottom || old_left.top != l.top {
+        InvalidateRect(owner, ptr::null(), 0);
+    } else if old_left.right != l.right || old_right.left != r.left {
+        let radius = ui::sc(15);
+        let changed = RECT {
+            left: old_left.right.min(l.right) - radius,
+            right: old_right.left.max(r.left) + radius,
+            top: old_left.top,
+            bottom: old_left.bottom,
+        };
+        InvalidateRect(owner, &changed, 0);
+    }
     true
 }
 
@@ -641,7 +722,7 @@ pub unsafe fn style_rail() {
     InvalidateRect(rail, ptr::null(), 1);
 }
 
-unsafe fn chip(dc: HDC, mut rect: RECT, entry: Option<&Shortcut>, mode: usize, icon_px: i32, selected: bool, wrap: bool, rail: bool, color: Option<u32>, symbol: Option<&str>) {
+unsafe fn chip(dc: HDC, mut rect: RECT, entry: Option<&Shortcut>, mode: usize, icon_px: i32, selected: bool, wrap: bool, rail: bool, color: Option<u32>, symbol: Option<&str>, rail_list: HWND) {
     let name = entry.map_or("上一级", |s| s.label.as_str());
     let folder = entry.is_some_and(|s| s.folder_icon);
     let tone = color.unwrap_or(ui::pal().accent);
@@ -686,7 +767,10 @@ unsafe fn chip(dc: HDC, mut rect: RECT, entry: Option<&Shortcut>, mode: usize, i
     if mode == 0 { rect.top = icon.bottom; }
     else if mode == 1 { rect.right = icon.left - if rail { 0 } else { ui::sc(4) }; }
     else { rect.left = icon.right + if rail { 0 } else { ui::sc(6) }; }
-    if mode == 0 {
+    if rail {
+        ui::inline_name(rail_list, dc, name, rect, color.unwrap_or(ui::pal().text),
+            if mode == 0 { DT_CENTER } else { DT_LEFT }, selected, 0, 0, base);
+    } else if mode == 0 {
         ui::text(dc, name, rect, color.unwrap_or(ui::pal().text), DT_CENTER);
     } else if wrap {
         rect.top += ui::sc(5);
@@ -714,7 +798,7 @@ unsafe fn draw_shortcut(data: &NMLVCUSTOMDRAW) -> LRESULT {
         .and_then(|i| RAIL_COLORS.get(i)).map(|(_, c)| *c);
     let font = ui::font(11, 400, ui::ui_face());
     let old = SelectObject(data.nmcd.hdc, font as _);
-    chip(data.nmcd.hdc, rect, entry.as_ref(), mode, icon, hot, false, true, color, history.then_some("◷"));
+    chip(data.nmcd.hdc, rect, entry.as_ref(), mode, icon, hot, false, true, color, history.then_some("◷"), data.nmcd.hdr.hwndFrom);
     SelectObject(data.nmcd.hdc, old);
     DeleteObject(font as _);
     CDRF_SKIPDEFAULT as LRESULT
@@ -791,7 +875,7 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     r.bottom -= scroll;
                     if r.bottom < 0 || r.top >= cr.bottom { continue; }
                     let entry = shortcut(1, i);
-                    chip(dc, r, entry.as_ref(), 2, 16, pressed.is_some_and(|(row, _)| row == i), r.bottom-r.top > ui::sc(28), false, None, None);
+                    chip(dc, r, entry.as_ref(), 2, 16, pressed.is_some_and(|(row, _)| row == i), r.bottom-r.top > ui::sc(28), false, None, None, ptr::null_mut());
                 }
             }
             SelectObject(dc, old);
@@ -1387,26 +1471,6 @@ pub unsafe fn notify(h: HWND, hdr: &NMHDR, lp: LPARAM) -> Option<LRESULT> {
             let row = hit_shelf(list, shelf, pt).0.or_else(|| usize::try_from(hit.iItem).ok());
             menu_at(h, shelf, row, pt);
             return Some(1);
-        }
-        LVN_GETINFOTIPW if shelf == Some(0) => {
-            let tip = &*(lp as *const NMLVGETINFOTIPW);
-            let row = tip.iItem as usize;
-            let item = shortcut(0, row).or_else(|| with(|w| match w.rail_rows.get(row) {
-                Some(RailRow::Place(s)) => Some(s.clone()),
-                Some(RailRow::History(name)) => Some(Shortcut {
-                    id: 0, parent: 0, shelf: 0, label: name.clone(), path: None, folder_icon: false,
-                }),
-                _ => None,
-            }).flatten());
-            if let Some(item) = item {
-                let text = w(&item.label);
-                let max = tip.cchTextMax.max(0) as usize;
-                if max > 0 && !tip.pszText.is_null() {
-                    let count = (text.len() - 1).min(max - 1);
-                    ptr::copy_nonoverlapping(text.as_ptr(), tip.pszText, count);
-                    *tip.pszText.add(count) = 0;
-                }
-            }
         }
         LVN_BEGINLABELEDITW if shelf.is_some() => {
             let edit = &*(lp as *const NMLVDISPINFOW);

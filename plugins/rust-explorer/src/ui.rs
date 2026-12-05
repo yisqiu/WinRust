@@ -14,6 +14,26 @@ pub fn listbg() -> u32 { if winrust_common::style::style().light() { winrust_com
 pub fn pill() -> u32 { if winrust_common::style::style().light() { mix(pal().bg, pal().text, 0.06) } else { mix(pal().bg, 0, 0.35) } }
 pub fn off() -> u32 { mix(pal().dim, pal().bg, 0.45) }
 
+#[cfg(debug_assertions)]
+pub(crate) fn name_qa(event: &str, row: usize) -> bool {
+    use std::io::Write;
+    thread_local! {
+        static TRACE: std::cell::RefCell<Option<std::fs::File>> = std::cell::RefCell::new(
+            std::env::var_os("WINRUST_NAME_QA_TRACE").and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok())
+        );
+    }
+    TRACE.with_borrow_mut(|trace| {
+        if let Some(file) = trace {
+            let mut qpc = 0;
+            unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut qpc); }
+            let _ = writeln!(file, "{event}\t{row}\t{qpc}");
+            true
+        } else {
+            false
+        }
+    })
+}
+
 pub const CHROME_H: i32 = 40;
 pub const TITLE_H: i32 = 35;
 pub const STATUS_H: i32 = 26;
@@ -178,10 +198,7 @@ pub unsafe fn restyle(h: HWND) {
         DeleteObject(f as HGDIOBJ);
     }
     dark_title(h);
-    // the window class was registered with the old background brush (shows while a pane resizes)
-    let old = SetClassLongPtrW(h, GCLP_HBRBACKGROUND, CreateSolidBrush(pal().bg) as isize);
-    DeleteObject(old as HGDIOBJ);
-    RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+    RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
 }
 
 /// Dark list: themed scrollbars and header, own colours and font, taller rows.
@@ -193,6 +210,7 @@ pub fn style_list(list: HWND) {
         for (m, c) in [(LVM_SETBKCOLOR, listbg()), (LVM_SETTEXTBKCOLOR, listbg()), (LVM_SETTEXTCOLOR, pal().text)] { SendMessageW(list, m, 0, c as isize); }
         SendMessageW(list, WM_SETFONT, font(14, 400, ui_face()) as usize, 1);
         row_height(list, true);
+        if !desk() { prepare_name_tail(list); }
         SetWindowSubclass(list, Some(list_sub), 1, 0); // paints the column header (the theme alone leaves it dim)
     }
 }
@@ -210,7 +228,8 @@ pub fn row_height(list: HWND, on: bool) {
 }
 
 thread_local! {
-    static NAMEHOVER: [Cell<Option<POINT>>; 2] = const { [Cell::new(None), Cell::new(None)] };
+    static NAMEHOVER: [Cell<Option<usize>>; 2] = const { [Cell::new(None), Cell::new(None)] };
+    static NAME_REGIONS: std::cell::RefCell<[HashMap<usize, RECT>; 2]> = Default::default();
     static ROWHOT: [Cell<isize>; 2] = const { [Cell::new(-1), Cell::new(-1)] }; // list row under the pointer
     static FONTS: Cell<(isize, isize)> = const { Cell::new((0, 0)) }; // (name, details) fonts of the list rows
 }
@@ -277,6 +296,8 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
         }
         CDDS_ITEMPREPAINT => {
             let i = cd.nmcd.dwItemSpec;
+            #[cfg(debug_assertions)]
+            name_qa("paint-file", i);
             let row = ST.with(|c| {
                 let mut st = c.try_borrow_mut().ok()?;
                 let Pane { dir, rows, .. } = &mut *st;
@@ -332,18 +353,21 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 fill(dc, rc(cols[0].left + sc(7), r.top + sc(2), end, r.bottom - sc(2)), color, sc(7));
             }
             if icon >= 0 { ImageList_Draw(himl as _, icon, dc, cols[0].left + sc(16), (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
-            let cursor = NAMEHOVER.with(|hover| hover[PANE.get()].get());
             let mut measure: RECT = std::mem::zeroed();
-            let reveal = hot && cursor.is_some_and(|p| p.x >= content.left && p.x < content.right
-                && p.y >= content.top && p.y < content.bottom)
-                && {
-                    DrawTextW(dc, w(shown).as_ptr(), -1, &mut measure, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-                    measure.right > content.right - content.left
-                };
+            DrawTextW(dc, w(shown).as_ptr(), -1, &mut measure, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            let clipped = measure.right > content.right - content.left;
+            NAME_REGIONS.with_borrow_mut(|regions| {
+                let regions = &mut regions[PANE.get()];
+                if clipped {
+                    if regions.len() >= 512 { regions.clear(); }
+                    regions.insert(i, RECT { left: cols[0].left + sc(16), ..content });
+                } else {
+                    regions.remove(&i);
+                }
+            });
+            let reveal = clipped && NAMEHOVER.with(|hover| hover[PANE.get()].get() == Some(i));
             if reveal {
-                show_name_tail(list, shown, content, cr.right, content.left + measure.right);
-            } else if hot {
-                hide_name_tail(list);
+                show_name_tail(list, shown, content, cr.right, content.left + measure.right, f_name as HFONT, pal().text, listbg());
             }
             let saved_dc = if reveal {
                 SetTextColor(dc, pal().text);
@@ -442,13 +466,31 @@ pub unsafe fn compact_columns(list: HWND) {
 
 /// Fit the three visible columns inside the client, reserving room for the vertical scrollbar.
 pub unsafe fn fit_columns(list: HWND) {
+    fit_columns_for_layout(list, true);
+}
+
+pub unsafe fn fit_columns_for_layout(list: HWND, redraw: bool) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
     let width = (cr.right - sc(16)).max(0);
     let size = (width / 5).min(sc(84));
     let date = (width * 31 / 100).min(sc(155));
-    for (col, width) in [(0, width - size - date), (1, date), (2, 0), (3, size)] {
-        SendMessageW(list, LVM_SETCOLUMNWIDTH, col, width as isize);
+    let widths = [(0, width - size - date), (1, date), (2, 0), (3, size)];
+    let changed = widths.map(|(col, width)| SendMessageW(list, LVM_GETCOLUMNWIDTH, col, 0) != width as isize);
+    if !changed.contains(&true) { return; }
+    let visible = GetWindowLongW(list, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+    RedrawWindow(GetParent(list), ptr::null(), ptr::null_mut(), RDW_NOERASE | RDW_NOCHILDREN);
+    if visible { SendMessageW(list, WM_SETREDRAW, 0, 0); }
+    for ((col, width), changed) in widths.into_iter().zip(changed) {
+        if changed {
+            #[cfg(debug_assertions)] name_qa("split-column", col);
+            SendMessageW(list, LVM_SETCOLUMNWIDTH, col, width as isize);
+        }
+    }
+    if visible { SendMessageW(list, WM_SETREDRAW, 1, 0); }
+    RedrawWindow(GetParent(list), ptr::null(), ptr::null_mut(), RDW_NOERASE | RDW_NOCHILDREN);
+    if redraw {
+        RedrawWindow(list, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
     }
 }
 
@@ -486,28 +528,47 @@ struct NameTail {
     height: i32,
     offset: i32,
     name: String,
+    ink: u32,
+    background: u32,
 }
 thread_local! {
     static NAME_TAIL: std::cell::RefCell<Option<NameTail>> = const { std::cell::RefCell::new(None) };
     static NAME_TAIL_WND: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
 }
 
-unsafe fn hide_name_tail(list: HWND) {
+pub(crate) unsafe fn hide_name_tail(list: HWND) {
     if NAME_TAIL.with_borrow(|tail| tail.as_ref().is_some_and(|tail| tail.list == list as isize)) {
         NAME_TAIL.with_borrow_mut(|tail| *tail = None);
         ShowWindow(NAME_TAIL_WND.get(), SW_HIDE);
     }
 }
 
-unsafe fn show_name_tail(list: HWND, name: &str, area: RECT, client_right: i32, full_right: i32) {
+pub(crate) unsafe fn show_name_tail(list: HWND, name: &str, area: RECT, client_right: i32, full_right: i32, font: HFONT, ink: u32, background: u32) {
     if full_right <= client_right { hide_name_tail(list); return; }
     let mut point = POINT { x: client_right, y: area.top };
     ClientToScreen(list, &mut point);
     let tail = NameTail {
         list: list as isize, x: point.x, y: point.y, width: full_right - client_right,
-        height: area.bottom - area.top, offset: area.left - client_right, name: name.to_owned(),
+        height: area.bottom - area.top, offset: area.left - client_right, name: name.to_owned(), ink, background,
     };
     if NAME_TAIL.with_borrow(|current| current.as_ref() == Some(&tail)) { return; }
+    let hwnd = prepare_name_tail(list);
+    if hwnd.is_null() { return; }
+    #[cfg(debug_assertions)]
+    name_qa("tail-upload-start", 0);
+    if upload_name_tail(hwnd, &tail, font) {
+        #[cfg(debug_assertions)]
+        name_qa("tail-upload-end", 0);
+        NAME_TAIL.with_borrow_mut(|current| *current = Some(tail));
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        #[cfg(debug_assertions)]
+        name_qa("tail-show-end", 0);
+    } else {
+        hide_name_tail(list);
+    }
+}
+
+unsafe fn prepare_name_tail(list: HWND) -> HWND {
     let mut hwnd = NAME_TAIL_WND.get();
     if hwnd.is_null() {
         let instance = GetModuleHandleW(ptr::null());
@@ -517,43 +578,105 @@ unsafe fn show_name_tail(list: HWND, name: &str, area: RECT, client_right: i32, 
         });
         hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             class.as_ptr(), ptr::null(), WS_POPUP, 0, 0, 0, 0, GetParent(list), ptr::null_mut(), instance, ptr::null());
-        if hwnd.is_null() { return; }
+        if hwnd.is_null() { return hwnd; }
         NAME_TAIL_WND.set(hwnd);
     }
-    let (x, y, width, height) = (tail.x, tail.y, tail.width, tail.height);
-    NAME_TAIL.with_borrow_mut(|current| *current = Some(tail));
-    SetLayeredWindowAttributes(hwnd, name_tail_key(), 0, LWA_COLORKEY);
-    SetWindowPos(hwnd, HWND_TOP, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    InvalidateRect(hwnd, ptr::null(), 0);
-    UpdateWindow(hwnd);
+    hwnd
 }
 
-fn name_tail_key() -> u32 {
-    if winrust_common::style::style().light() { 0xffffff } else { 0 }
+/// Owner-drawn lists may paint into a row buffer. `dx/dy` locate that buffer in the client area.
+pub(crate) unsafe fn inline_name(list: HWND, dc: HDC, name: &str, area: RECT, color: u32,
+    flags: u32, hot: bool, dx: i32, dy: i32, background: u32) {
+    let mut bounds: RECT = std::mem::zeroed();
+    DrawTextW(dc, w(name).as_ptr(), -1, &mut bounds, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    if !hot || bounds.right <= area.right - area.left {
+        if hot { hide_name_tail(list); }
+        let align = if bounds.right > area.right - area.left { DT_LEFT } else { flags };
+        text(dc, name, area, color, align);
+        return;
+    }
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut client);
+    let full_right = dx + area.left + bounds.right;
+    let font = GetCurrentObject(dc, OBJ_FONT as u32) as HFONT;
+    let anchor = rc(area.left + dx, area.top + dy, area.right + dx, area.bottom + dy);
+    show_name_tail(list, name, anchor, client.right, full_right, font, color, background);
+    SetTextColor(dc, color);
+    DrawTextW(dc, w(name).as_ptr(), -1, &mut rc(area.left, area.top, client.right - dx, area.bottom),
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+}
+
+fn opaque_tail() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !cfg!(debug_assertions) || *MODE.get_or_init(|| std::env::var_os("WINRUST_NAME_TAIL").is_none_or(|mode| mode != "B"))
+}
+
+fn premultiply_mask(pixels: &mut [u32], width: usize, ink: u32, background: u32, opaque: bool) {
+    let coverage: Vec<u32> = pixels.iter().map(|value| value & 255).collect();
+    let (r, g, b) = (ink & 255, (ink >> 8) & 255, (ink >> 16) & 255);
+    let (br, bg, bb) = (background & 255, (background >> 8) & 255, (background >> 16) & 255);
+    let height = pixels.len() / width;
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let (x, y) = (i % width, i / width);
+        let alpha = coverage[i];
+        let mut outline = if opaque { 255 } else { alpha };
+        if !opaque {
+            for row in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                for col in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                    outline = outline.max(coverage[row * width + col]);
+                }
+            }
+        }
+        let back = outline - alpha;
+        let channel = |fg, bg| (fg * alpha + bg * back + 127) / 255;
+        *pixel = (outline << 24) | (channel(r, br) << 16) | (channel(g, bg) << 8) | channel(b, bb);
+    }
+}
+
+unsafe fn upload_name_tail(hwnd: HWND, tail: &NameTail, font: HFONT) -> bool {
+    if tail.width <= 0 || tail.height <= 0 { return false; }
+    let dc = CreateCompatibleDC(ptr::null_mut());
+    if dc.is_null() { return false; }
+    let mut info: BITMAPINFO = std::mem::zeroed();
+    info.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: tail.width,
+        biHeight: -tail.height, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB,
+        ..std::mem::zeroed()
+    };
+    let mut bits = ptr::null_mut();
+    let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+    if bitmap.is_null() || bits.is_null() { DeleteDC(dc); return false; }
+    let old_bitmap = SelectObject(dc, bitmap);
+    let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), tail.width as usize * tail.height as usize);
+    pixels.fill(0);
+    let mut lf: LOGFONTW = std::mem::zeroed();
+    GetObjectW(font, size_of::<LOGFONTW>() as i32, (&mut lf as *mut LOGFONTW).cast());
+    lf.lfQuality = ANTIALIASED_QUALITY as u8;
+    let gray_font = CreateFontIndirectW(&lf);
+    let old_font = SelectObject(dc, if gray_font.is_null() { font } else { gray_font });
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, 0xffffff);
+    DrawTextW(dc, w(&tail.name).as_ptr(), -1, &mut rc(tail.offset, 0, tail.width, tail.height),
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    GdiFlush();
+    premultiply_mask(pixels, tail.width as usize, tail.ink, tail.background, opaque_tail());
+    let destination = POINT { x: tail.x, y: tail.y };
+    let source = POINT { x: 0, y: 0 };
+    let size = SIZE { cx: tail.width, cy: tail.height };
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    let ok = UpdateLayeredWindow(hwnd, ptr::null_mut(), &destination, &size, dc, &source, 0, &blend, ULW_ALPHA) != 0;
+    SelectObject(dc, old_font);
+    if !gray_font.is_null() { DeleteObject(gray_font); }
+    SelectObject(dc, old_bitmap);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    ok
 }
 
 unsafe extern "system" fn name_tail_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_NCHITTEST => HTTRANSPARENT as isize,
         WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let dc = BeginPaint(hwnd, &mut ps);
-            NAME_TAIL.with_borrow(|tail| if let Some(tail) = tail {
-                let area = rc(0, 0, tail.width, tail.height);
-                let brush = CreateSolidBrush(name_tail_key());
-                FillRect(dc, &area, brush);
-                DeleteObject(brush);
-                let old = SelectObject(dc, FONTS.get().0 as HFONT);
-                SetBkMode(dc, TRANSPARENT as i32);
-                SetTextColor(dc, pal().text);
-                DrawTextW(dc, w(&tail.name).as_ptr(), -1, &mut rc(tail.offset, 0, tail.width, tail.height),
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-                SelectObject(dc, old);
-            });
-            EndPaint(hwnd, &ps);
-            0
-        }
         WM_NCDESTROY => {
             NAME_TAIL_WND.set(ptr::null_mut());
             NAME_TAIL.with_borrow_mut(|tail| *tail = None);
@@ -635,28 +758,41 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         ht.pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
         let i = SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
         let pane = usize::from(workspace::is_right(h));
-        let point = (put(h, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize).then_some(ht.pt);
-        if let Some(point) = point && !desk() {
-            let mut sub = LVHITTESTINFO { pt: point, ..std::mem::zeroed() };
-            put(h, LVM_SUBITEMHITTEST, 0, &mut sub as *mut _ as isize);
-            let tip = put(h, LVM_GETTOOLTIPS, 0, 0) as HWND;
-            put(tip, TTM_ACTIVATE, usize::from(sub.iSubItem != 0), 0);
-        }
-        let previous = NAMEHOVER.with(|hover| hover[pane].replace(point));
+        let hint = usize::try_from(i).ok().filter(|row| !desk()
+            && NAME_REGIONS.with_borrow(|regions| regions[pane].get(row).is_some_and(|r|
+                (r.left..r.right).contains(&ht.pt.x) && (r.top..r.bottom).contains(&ht.pt.y))));
+        let previous = NAMEHOVER.with(|hover| hover[pane].replace(hint));
         let old = ROWHOT.with(|r| r[pane].replace(i));
+        if previous != hint { hide_name_tail(h); }
         if old != i {
-            hide_name_tail(h);
             redraw_row(h, old);
             redraw_row(h, i);
-            let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
-            TrackMouseEvent(&mut tme);
-        } else if i >= 0 && previous.map(|p| p.x) != point.map(|p| p.x) {
+            if old < 0 && i >= 0 {
+                let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+                TrackMouseEvent(&mut tme);
+            }
+        } else if previous != hint {
             redraw_row(h, i);
         }
-    } else if matches!(m, WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_HSCROLL | WM_VSCROLL | LVM_SETITEMCOUNT | WM_SIZE | WM_KILLFOCUS | WM_NCDESTROY) {
+        if previous != hint {
+            #[cfg(debug_assertions)]
+            name_qa(if hint.is_some() { "enter-file" } else { "leave-file" }, i as usize);
+            UpdateWindow(h);
+            #[cfg(debug_assertions)]
+            if name_qa("paint-returned", i as usize) && hint.is_some() {
+                let result = windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                if result >= 0 { name_qa("dwm-frame-file", i as usize); }
+            }
+        }
+    } else if matches!(m, WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_HSCROLL | WM_VSCROLL | LVM_SETITEMCOUNT |
+        LVM_SETVIEW | LVM_SETCOLUMNWIDTH | WM_SIZE | WM_KILLFOCUS | WM_NCDESTROY) {
         hide_name_tail(h);
-        NAMEHOVER.with(|hover| hover[usize::from(workspace::is_right(h))].set(None));
-        redraw_row(h, ROWHOT.with(|r| r[usize::from(workspace::is_right(h))].replace(-1)));
+        let pane = usize::from(workspace::is_right(h));
+        NAMEHOVER.with(|hover| hover[pane].set(None));
+        if !matches!(m, WM_MOUSELEAVE | WM_KILLFOCUS) {
+            NAME_REGIONS.with_borrow_mut(|regions| regions[pane].clear());
+        }
+        redraw_row(h, ROWHOT.with(|r| r[pane].replace(-1)));
     }
     if m == WM_SETFOCUS || m == WM_KILLFOCUS {
         InvalidateRect(h, ptr::null(), 0); // the selection is accent-coloured only while the list has the focus
@@ -988,12 +1124,55 @@ unsafe fn paint_chrome(hwnd: HWND) {
     EndPaint(hwnd, &ps);
 }
 
+struct FrameBuffer {
+    size: (i32, i32),
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+}
+
+impl Drop for FrameBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+thread_local! {
+    static FRAME_BUFFER: std::cell::RefCell<Option<FrameBuffer>> = const { std::cell::RefCell::new(None) };
+}
+
+pub unsafe fn release_frame_buffer() {
+    FRAME_BUFFER.with_borrow_mut(|cache| *cache = None);
+}
+
+unsafe fn frame_buffer(screen: HDC, width: i32, height: i32) -> Option<HDC> {
+    FRAME_BUFFER.with_borrow_mut(|cache| {
+        if let Some(buffer) = cache.as_ref().filter(|b| b.size == (width, height)) { return Some(buffer.dc); }
+        let dc = CreateCompatibleDC(screen);
+        if dc.is_null() { return None; }
+        let bitmap = CreateCompatibleBitmap(screen, width.max(1), height.max(1));
+        if bitmap.is_null() { DeleteDC(dc); return None; }
+        let previous = SelectObject(dc, bitmap);
+        *cache = Some(FrameBuffer { size: (width, height), dc, bitmap, previous });
+        Some(dc)
+    })
+}
+
 /// Item / selection counts and the sort order, along the bottom edge.
 pub unsafe fn paint_status(h: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
-    let dc = BeginPaint(h, &mut ps);
+    let screen = BeginPaint(h, &mut ps);
+    #[cfg(debug_assertions)] name_qa("split-paint", 0);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
+    let dc = frame_buffer(screen, cr.right, cr.bottom).unwrap_or(screen);
+    let _ = SaveDC(dc);
+    IntersectClipRect(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom);
+    fill(dc, ps.rcPaint, pal().bg, 0);
     workspace::paint_frames(dc);
     let strip = rc(0, cr.bottom - sc(STATUS_H), cr.right, cr.bottom);
     let bg = CreateSolidBrush(pal().bg);
@@ -1005,24 +1184,26 @@ pub unsafe fn paint_status(h: HWND) {
         c.try_borrow().ok().map(|s| {
             // selected count and the total size of the selected files
             let (mut n, mut bytes, mut i) = (0usize, 0u64, -1isize);
+            let mut folder = None;
             loop {
                 i = SendMessageW(s.list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize);
                 let Some(r) = usize::try_from(i).ok().and_then(|i| s.rows.get(i)) else { break };
                 if r.hdr { continue; }
                 n += 1;
+                if r.dir && n == 1 { folder = folder_sizes::details(&s.dir.join(&r.name), r.time); }
                 if !r.dir { bytes += r.size; }
             }
-            (s.rows.iter().filter(|r| !r.hdr).count(), n, bytes)
+            (s.rows.iter().filter(|r| !r.hdr).count(), n, bytes, folder.filter(|_| n == 1))
         })
     });
-    if let Some((n, sel, bytes)) = snap {
+    if let Some((n, sel, bytes, folder)) = snap {
         let selected = |s: usize| tf!("выбрано: {}", "{} selected", ja: "{} 個選択", pt: "{} selecionado(s)", zh: "已选择 {} 项", s);
         let left = match (sel, bytes) {
             (0, _) => items_text(n),
             (s, 0) => format!("{}  \u{00B7}  {}", items_text(n), selected(s)),
             (s, b) => format!("{}  \u{00B7}  {}  \u{00B7}  {}", items_text(n), selected(s), size_text(b)),
         };
-        let left = crate::jobs::status_text().unwrap_or(left); // a copy, packing or unpacking in progress
+        let left = crate::jobs::status_text().or(folder).unwrap_or(left); // a copy, packing or unpacking in progress
         let by = [
             t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称"),
             t!("Дата", "Date", ja: "日付", pt: "Data", zh: "日期"),
@@ -1037,6 +1218,11 @@ pub unsafe fn paint_status(h: HWND) {
         text(dc, &right, rc(strip.right / 2, strip.top, strip.right - sc(14), strip.bottom), pal().dim, DT_RIGHT);
         SelectObject(dc, of);
         DeleteObject(f);
+    }
+    RestoreDC(dc, -1);
+    if dc != screen {
+        let r = ps.rcPaint;
+        BitBlt(screen, r.left, r.top, r.right - r.left, r.bottom - r.top, dc, r.left, r.top, SRCCOPY);
     }
     EndPaint(h, &ps);
 }
@@ -1424,5 +1610,20 @@ mod nav_tests {
         assert_eq!(nav_clamp(0, 50, 900, 400), 50);
         assert_eq!(nav_clamp(480, 50, 900, 400), 500);
         assert_eq!(nav_clamp(500, 0, 300, 400), 0); // everything fits
+    }
+}
+
+#[cfg(test)]
+mod name_tail_tests {
+    use super::premultiply_mask;
+
+    #[test]
+    fn alpha_tail_keeps_rgb_premultiplied() {
+        let mut outlined = [0, 0x80, 0, 0];
+        premultiply_mask(&mut outlined, 4, 0x00ffffff, 0, false);
+        assert_eq!(outlined, [0x80000000, 0x80808080, 0x80000000, 0]);
+        let mut opaque = [0, 0x80];
+        premultiply_mask(&mut opaque, 2, 0x00ffffff, 0, true);
+        assert_eq!(opaque, [0xff000000, 0xff808080]);
     }
 }

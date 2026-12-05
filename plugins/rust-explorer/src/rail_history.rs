@@ -54,6 +54,7 @@ unsafe fn set_hover(list: HWND, row: Option<usize>) {
         let row = row.filter(|&i| i < p.paths.len());
         (p.hot != row).then(|| (std::mem::replace(&mut p.hot, row), row))
     }) else { return };
+    ui::hide_name_tail(list);
     if let Some(i) = old { invalidate_row(list, i); }
     if let Some(i) = row { invalidate_row(list, i); }
 }
@@ -115,7 +116,10 @@ unsafe fn draw_item(item: &DRAWITEMSTRUCT) {
     let previous = SelectObject(dc, font as _);
     SetBkMode(dc, TRANSPARENT as i32);
     let label = path.as_deref().map(Path::to_string_lossy).unwrap_or_else(|| "暂无访问记录".into());
-    ui::text(dc, &label, RECT { left: x + ui::sc(23), right: r.right - ui::sc(8), ..r }, palette.text, DT_LEFT | DT_PATH_ELLIPSIS);
+    let mouse = hot && OPEN.with_borrow(|p| p.as_ref().is_some_and(|p| p.tracking));
+    ui::inline_name(item.hwndItem, dc, &label, RECT { left: x + ui::sc(23), right: r.right - ui::sc(8), ..r },
+        palette.text, DT_LEFT | DT_PATH_ELLIPSIS, mouse && path.is_some(),
+        dst.left - r.left, dst.top - r.top, background());
     SelectObject(dc, previous);
     if !bitmap.is_null() {
         BitBlt(item.hDC, dst.left, dst.top, width, height, dc, 0, 0, SRCCOPY);
@@ -154,14 +158,17 @@ unsafe extern "system" fn list_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: 
                 }
             }
             choose(h, mouse_row(h, lp));
+            UpdateWindow(h);
             return 0;
         }
+        WM_NCDESTROY => { ui::hide_name_tail(h); }
         WM_MOUSELEAVE => {
             OPEN.with_borrow_mut(|p| { if let Some(p) = p.as_mut() { p.tracking = false; } });
             choose(h, None);
             return 0;
         }
         WM_MOUSEWHEEL => {
+            ui::hide_name_tail(h);
             let delta = ((wp >> 16) as i16) as i32;
             let top = put(h, LB_GETTOPINDEX, 0, 0) as i32;
             let row = put(h, LB_GETITEMHEIGHT, 0, 0) as i32;
