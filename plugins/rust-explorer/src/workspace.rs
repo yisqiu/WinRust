@@ -75,6 +75,7 @@ struct Workspace {
     rail_rows: Vec<RailRow>,
     rail_hot: Option<usize>,
     rail_colors: std::collections::BTreeMap<String, usize>,
+    rail_glyphs: std::collections::BTreeMap<String, usize>,
     drives: Vec<PathBuf>,
     visits: Vec<workspace_config::Visit>,
     resizing: Option<(i32, i32, i32, bool)>,
@@ -529,11 +530,8 @@ pub unsafe fn init(h: HWND) {
     let rail_text = pref("rail-text.txt").and_then(|s| s.trim().parse::<usize>().ok()).filter(|v| *v < 3).unwrap_or(0);
     let rail_icon = pref("rail-icon.txt").and_then(|s| s.trim().parse::<i32>().ok())
         .filter(|n| matches!(n, 16 | 32)).unwrap_or(16);
-    let rail_colors = pref("rail-colors.txt").unwrap_or_default().lines().filter_map(|line| {
-        let (key, value) = line.split_once('\t')?;
-        let value = value.parse::<usize>().ok()?;
-        (value > 0 && value < RAIL_COLORS.len()).then(|| (key.to_owned(), value))
-    }).collect();
+    let rail_colors = read_rail_choices("rail-colors.txt", RAIL_COLORS.len());
+    let rail_glyphs = read_rail_choices("rail-glyphs.txt", RAIL_GLYPHS.len());
     let width_dip = pref("rail-width.txt").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(64).clamp(24, 240);
     let left_chrome = ST.with_borrow(|st| st.tab);
     let type_edits = [left_chrome, chrome].map(|bar| {
@@ -556,11 +554,12 @@ pub unsafe fn init(h: HWND) {
         SetWindowSubclass(button, Some(caption_mouse), 9, 0); // hover highlight, like the system caption buttons
     }
     let copy_path = child(h, "BUTTON", "路径", BS_OWNERDRAW as u32 | WS_TABSTOP, COPY_PATH);
+    SetWindowSubclass(copy_path, Some(caption_mouse), 9, 0);
     let left_share = pref("pane-share").and_then(|s| s.parse::<i32>().ok()).unwrap_or(500).clamp(0, 1000);
     WORK.set(Some(Workspace {
         right, address, chrome, pairs, caption_buttons, copy_path, bars: [middle, bottom],
         favorites: Vec::new(), favorite_scroll: 0, favorite_max_scroll: 0, favorite_press: None, favorite_marker: None, favorite_target: None, favorite_edit: None,
-        shortcuts: Vec::new(), group: [0; 2], visible: Default::default(), drag: None, active_right: false, search: None, frames: Default::default(), splitters, hover_splitter: ptr::null_mut(), width_dip, left_share, rail_text, rail_icon, rail_rows: Vec::new(), rail_hot: None, rail_colors, drives: Vec::new(), visits: Vec::new(), resizing: None,
+        shortcuts: Vec::new(), group: [0; 2], visible: Default::default(), drag: None, active_right: false, search: None, frames: Default::default(), splitters, hover_splitter: ptr::null_mut(), width_dip, left_share, rail_text, rail_icon, rail_rows: Vec::new(), rail_hot: None, rail_colors, rail_glyphs, drives: Vec::new(), visits: Vec::new(), resizing: None,
     }));
     in_pane(1, || {
         let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 0, 16);
@@ -590,8 +589,8 @@ pub unsafe fn hydrate() {
 }
 
 pub unsafe fn layout(cw: i32, ch: i32) -> bool {
-    let Some((right, chrome, pairs, caption_buttons, copy_path, bars, splitters, width, share, search)) =
-        with(|w| (w.right, w.chrome, w.pairs, w.caption_buttons, w.copy_path, w.bars, w.splitters, w.width_dip, w.left_share, w.search.as_ref().map(|s| s.pane))) else { return false };
+    let Some((right, chrome, pairs, caption_buttons, copy_path, bars, splitters, width, share, rail_icon, rail_text, search)) =
+        with(|w| (w.right, w.chrome, w.pairs, w.caption_buttons, w.copy_path, w.bars, w.splitters, w.width_dip, w.left_share, w.rail_icon, w.rail_text, w.search.as_ref().map(|s| s.pane))) else { return false };
     let middle = ui::sc(width).min(cw / 3);
     let available = (cw - middle).max(0);
     let min = ui::sc(155).min(available / 2);
@@ -661,7 +660,7 @@ pub unsafe fn layout(cw: i32, ch: i32) -> bool {
     }
     place(chrome, r.left + inset, r.top + inset, r.right - r.left - 2 * inset, list_top);
     place(right, r.left + inset, r.top + inset + list_top, r.right - r.left - 2 * inset, r.bottom - r.top - 2 * inset - list_top);
-    let path_h = ui::sc(26).min((split - rail_top).max(0));
+    let path_h = ui::sc(if rail_text == 0 { rail_icon + 16 } else { rail_icon.max(16) }).min((split - rail_top).max(0));
     let path_top = split - path_h;
     place(bars[0], left + grip, rail_top, middle - 2 * grip, path_top - rail_top);
     place(copy_path, left + grip, path_top, middle - 2 * grip, path_h);
@@ -743,6 +742,67 @@ const RAIL_COLORS: [(&str, u32); 7] = [
     ("红色", 0x007b78f8), ("紫色", 0x00ee98c5), ("青色", 0x00ddd66f),
 ];
 
+const PATH_RAIL_KEY: &str = "copy-full-path";
+const RAIL_GLYPH_FIRST: usize = 4130;
+const RAIL_GLYPHS: [(&str, &str); 9] = [
+    ("默认图标", ""), ("复制", "\u{E8C8}"), ("链接", "\u{E71B}"),
+    ("文件夹", "\u{E8B7}"), ("星标", "\u{E734}"), ("历史", "\u{E81C}"),
+    ("电脑", "\u{E7F4}"), ("文档", "\u{E8A5}"), ("书签", "\u{E8A4}"),
+];
+
+fn read_rail_choices(file: &str, limit: usize) -> std::collections::BTreeMap<String, usize> {
+    pref(file).unwrap_or_default().lines().filter_map(|line| {
+        let (key, value) = line.split_once('\t')?;
+        let value = value.parse::<usize>().ok()?;
+        (value > 0 && value < limit).then(|| (key.to_owned(), value))
+    }).collect()
+}
+
+fn rail_color(key: &str) -> Option<u32> {
+    with(|w| w.rail_colors.get(key).copied()).flatten()
+        .and_then(|i| RAIL_COLORS.get(i)).map(|(_, color)| *color)
+}
+
+fn rail_glyph(key: &str) -> Option<&'static str> {
+    with(|w| w.rail_glyphs.get(key).or_else(|| w.rail_glyphs.get("default")).copied()).flatten()
+        .and_then(|i| RAIL_GLYPHS.get(i)).map(|(_, glyph)| *glyph)
+}
+
+unsafe fn rail_style_menu(menu: HMENU, key: &str, colors: bool) {
+    let icon_menu = CreatePopupMenu();
+    let icon = with(|w| w.rail_glyphs.get(key).copied().unwrap_or(0)).unwrap_or(0);
+    for (i, (title, glyph)) in RAIL_GLYPHS.iter().enumerate() {
+        crate::menu::item(icon_menu, RAIL_GLYPH_FIRST + i, glyph, title, i == icon);
+    }
+    crate::menu::submenu(menu, "\u{E790}", if colors { "更换图标" } else { "更换默认图标" }, icon_menu);
+    if colors {
+        let color_menu = CreatePopupMenu();
+        let color = with(|w| w.rail_colors.get(key).copied().unwrap_or(0)).unwrap_or(0);
+        for (i, (title, _)) in RAIL_COLORS.iter().enumerate() {
+            crate::menu::item(color_menu, 4170 + i, "", title, i == color);
+        }
+        crate::menu::submenu(menu, "\u{E790}", "更换颜色", color_menu);
+    }
+}
+
+unsafe fn apply_rail_style(h: HWND, key: &str, action: usize) {
+    let glyph = (RAIL_GLYPH_FIRST..RAIL_GLYPH_FIRST + RAIL_GLYPHS.len()).contains(&action);
+    let value = if glyph { action - RAIL_GLYPH_FIRST } else if (4170..=4176).contains(&action) {
+        action - 4170
+    } else { return };
+    let Some(mut next) = with(|w| if glyph { w.rail_glyphs.clone() } else { w.rail_colors.clone() }) else { return };
+    if value == 0 { next.remove(key); } else { next.insert(key.to_owned(), value); }
+    let content = next.iter().map(|(key, value)| format!("{key}\t{value}\n")).collect::<String>();
+    if save_pref(h, if glyph { "rail-glyphs.txt" } else { "rail-colors.txt" }, &content) {
+        if let Some(controls) = update(|w| {
+            if glyph { w.rail_glyphs = next; } else { w.rail_colors = next; }
+            [w.bars[0], w.copy_path]
+        }) {
+            for control in controls { InvalidateRect(control, ptr::null(), 0); }
+        }
+    }
+}
+
 fn rail_color_key(row: usize) -> Option<String> {
     with(|w| match w.rail_rows.get(row)? {
         RailRow::Shortcut(id) => Some(format!("shortcut:{id}")),
@@ -750,17 +810,6 @@ fn rail_color_key(row: usize) -> Option<String> {
         RailRow::History(_) => Some("history".into()),
         RailRow::Parent => Some("parent".into()),
     }).flatten()
-}
-
-unsafe fn set_rail_color(h: HWND, key: String, value: usize) {
-    let Some(mut next) = with(|w| w.rail_colors.clone()) else { return };
-    if value == 0 { next.remove(&key); } else { next.insert(key, value); }
-    let content = next.iter().map(|(key, value)| format!("{key}\t{value}\n")).collect::<String>();
-    if save_pref(h, "rail-colors.txt", &content) {
-        if let Some(rail) = update(|w| { w.rail_colors = next; w.bars[0] }) {
-            InvalidateRect(rail, ptr::null(), 0);
-        }
-    }
 }
 
 pub unsafe fn style_rail() {
@@ -791,6 +840,8 @@ pub unsafe fn style_rail() {
     put(rail, LVM_SETVIEW, LV_VIEW_DETAILS as usize, 0);
     if old != 0 { ImageList_Destroy(old as _); }
     InvalidateRect(rail, ptr::null(), 1);
+    relayout(GetParent(rail));
+    if let Some(button) = with(|w| w.copy_path) { InvalidateRect(button, ptr::null(), 0); }
 }
 
 unsafe fn chip(dc: HDC, mut rect: RECT, entry: Option<&Shortcut>, mode: usize, icon_px: i32, selected: bool, wrap: bool, rail: bool, color: Option<u32>, symbol: Option<&str>, rail_list: HWND, editing: bool) {
@@ -814,7 +865,16 @@ unsafe fn chip(dc: HDC, mut rect: RECT, entry: Option<&Shortcut>, mode: usize, i
     let iy = if mode == 0 && !icon_only { rect.top + iw / 2 } else { (rect.top + rect.bottom) / 2 };
     let icon = RECT { left: ix, right: ix + iw, top: iy - iw / 2, bottom: iy + iw / 2 };
     if let Some(symbol) = symbol {
-        ui::text(dc, symbol, icon, color.unwrap_or(ui::pal().dim), DT_CENTER);
+        if symbol.chars().next().is_some_and(|c| ('\u{E000}'..='\u{F8FF}').contains(&c)) {
+            let face = winrust_common::style::icon_face();
+            let font = ui::font(icon_px.min((iw * 96 / ui::sc(96).max(1)).max(8)), 400, face);
+            let old = SelectObject(dc, font as _);
+            ui::text(dc, symbol, icon, color.unwrap_or(ui::pal().dim), DT_CENTER);
+            SelectObject(dc, old);
+            DeleteObject(font as _);
+        } else {
+            ui::text(dc, symbol, icon, color.unwrap_or(ui::pal().dim), DT_CENTER);
+        }
     } else if entry.is_some_and(|s| s.path.as_ref().is_some_and(|p| is_pc(p) || p.has_root() && p.parent().is_none())) {
         let computer = entry.and_then(|s| s.path.as_ref()).is_some_and(|p| is_pc(p));
         let fill = color.unwrap_or_else(|| mix(ui::pal().dim, ui::pal().text, 0.25));
@@ -843,7 +903,7 @@ unsafe fn chip(dc: HDC, mut rect: RECT, entry: Option<&Shortcut>, mode: usize, i
     if mode == 0 { rect.top = icon.bottom; }
     else if mode == 1 { rect.right = icon.left - if rail { 0 } else { ui::sc(4) }; }
     else { rect.left = icon.right + if rail { 0 } else { ui::sc(6) }; }
-    if rail {
+    if rail && !rail_list.is_null() {
         ui::inline_name(rail_list, dc, name, rect, color.unwrap_or(ui::pal().text),
             if mode == 0 { DT_CENTER } else { DT_LEFT }, selected, 0, 0, base);
     } else if mode == 0 {
@@ -870,11 +930,12 @@ unsafe fn draw_shortcut(data: &NMLVCUSTOMDRAW) -> LRESULT {
     };
     let rect = data.nmcd.rc;
     let (mode, icon, hot) = with(|w| (w.rail_text, w.rail_icon, w.rail_hot == Some(row))).unwrap_or((0, 16, false));
-    let color = rail_color_key(row).and_then(|key| with(|w| w.rail_colors.get(&key).copied()).flatten())
-        .and_then(|i| RAIL_COLORS.get(i)).map(|(_, c)| *c);
+    let key = rail_color_key(row);
+    let color = key.as_deref().and_then(rail_color);
+    let symbol = rail_glyph(key.as_deref().unwrap_or("default")).or_else(|| history.then_some("◷"));
     let font = ui::font(11, 400, ui::ui_face());
     let old = SelectObject(data.nmcd.hdc, font as _);
-    chip(data.nmcd.hdc, rect, entry.as_ref(), mode, icon, hot, false, true, color, history.then_some("◷"), data.nmcd.hdr.hwndFrom, false);
+    chip(data.nmcd.hdc, rect, entry.as_ref(), mode, icon, hot, false, true, color, symbol, data.nmcd.hdr.hwndFrom, false);
     SelectObject(data.nmcd.hdc, old);
     DeleteObject(font as _);
     CDRF_SKIPDEFAULT as LRESULT
@@ -2045,13 +2106,9 @@ unsafe fn menu_at(h: HWND, shelf: usize, row: Option<usize>, pt: POINT) {
             crate::menu::item(m, 4150 + i, "", label, mode == i);
         }
     }
-    if let Some(key) = &color_key {
-        let picked = with(|w| w.rail_colors.get(key).copied().unwrap_or(0)).unwrap_or(0);
+    if shelf == 0 {
         crate::menu::sep(m);
-        crate::menu::note(m, "当前按钮颜色");
-        for (i, (label, _)) in RAIL_COLORS.iter().enumerate() {
-            crate::menu::item(m, 4170 + i, "", label, i == picked);
-        }
+        rail_style_menu(m, color_key.as_deref().unwrap_or("default"), color_key.is_some());
     }
     let _ = pt;
     let action = crate::menu::track(h, m).max(0) as usize;
@@ -2070,7 +2127,7 @@ unsafe fn menu_at(h: HWND, shelf: usize, row: Option<usize>, pt: POINT) {
         },
         MOVE_FAVORITE_UP => if let Some(entry) = valid { move_favorite_up(h, &entry); },
         4150..=4152 | 4160..=4161 => { command(h, action); },
-        4170..=4176 => if let Some(key) = color_key { set_rail_color(h, key, action - 4170); },
+        _ if shelf == 0 => apply_rail_style(h, color_key.as_deref().unwrap_or("default"), action),
         _ => {}
     }
 }
@@ -2103,6 +2160,14 @@ thread_local! { static CAPTION_HOT: std::cell::Cell<usize> = const { std::cell::
 /// The caption button under the pointer lights up (close turns red), as Windows' own do.
 unsafe extern "system" fn caption_mouse(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent};
+    if m == WM_CONTEXTMENU && GetDlgCtrlID(h) == COPY_PATH as i32 {
+        let owner = GetParent(h);
+        let menu = CreatePopupMenu();
+        rail_style_menu(menu, PATH_RAIL_KEY, true);
+        let action = crate::menu::track(owner, menu).max(0) as usize;
+        apply_rail_style(owner, PATH_RAIL_KEY, action);
+        return 0;
+    }
     match m {
         WM_MOUSEMOVE if CAPTION_HOT.get() != h as usize => {
             let old = CAPTION_HOT.replace(h as usize);
@@ -2130,8 +2195,8 @@ unsafe fn copy_selected_path(owner: HWND) {
             Ole::CF_UNICODETEXT,
         },
     };
-    let pane = usize::from(with(|w| w.active_right).unwrap_or(false));
-    let (list, _, paths) = in_pane(pane, selected);
+    let (list, dir, mut paths) = in_pane(active_pane(), selected);
+    if paths.is_empty() && !dir.as_os_str().is_empty() { paths.push(dir); }
     if paths.is_empty() { return; }
     let mut text = Vec::new();
     for (i, path) in paths.iter().enumerate() {
@@ -2167,18 +2232,14 @@ unsafe fn copy_selected_path(owner: HWND) {
 pub unsafe fn draw_caption_button(owner: HWND, lp: LPARAM) -> bool {
     let item = &*(lp as *const DRAWITEMSTRUCT);
     if item.CtlID as usize == COPY_PATH {
-        let pal = ui::pal();
-        let mut r = item.rcItem;
-        ui::fill(item.hDC, r, pal.bg, 0);
-        r.top += ui::sc(2);
-        r.bottom -= ui::sc(2);
-        let bg = if item.itemState & ODS_SELECTED as u32 != 0 { pal.active } else { pal.hover };
-        ui::fill(item.hDC, r, bg, ui::sc(6));
-        let narrow = r.right - r.left < ui::sc(26);
-        let font = ui::font(if narrow { 9 } else { 11 }, 400, ui::ui_face());
+        let (mode, icon) = with(|w| (w.rail_text, w.rail_icon)).unwrap_or((0, 16));
+        let color = rail_color(PATH_RAIL_KEY);
+        let glyph = rail_glyph(PATH_RAIL_KEY).unwrap_or("\u{E8C8}");
+        let entry = Shortcut { id: 0, parent: 0, shelf: 0, label: "路径".into(), path: None, folder_icon: false };
+        let hot = CAPTION_HOT.get() == item.hwndItem as usize || item.itemState & ODS_SELECTED as u32 != 0;
+        let font = ui::font(11, 400, ui::ui_face());
         let old = SelectObject(item.hDC, font as _);
-        SetBkMode(item.hDC, TRANSPARENT as i32);
-        ui::text(item.hDC, if narrow { "⧉" } else { "路径" }, r, pal.text, DT_CENTER);
+        chip(item.hDC, item.rcItem, Some(&entry), mode, icon, hot, false, true, color, Some(glyph), ptr::null_mut(), false);
         SelectObject(item.hDC, old);
         DeleteObject(font as _);
         return true;

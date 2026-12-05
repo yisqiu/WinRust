@@ -42,14 +42,17 @@ pub(crate) unsafe fn style_menu() {
 
 unsafe fn custom_page() {
     let title = t!("Дополнительные настройки", "Custom features", ja: "追加機能", pt: "Recursos personalizados", zh: "二开选项");
-    let toggle = t!("Двойной щелчок по панели активирует Arke", "Activate Arke by double-clicking the blank taskbar", ja: "タスクバーの空白のダブルクリックで Arke を表示", pt: "Ativar Arke com duplo clique na área vazia da barra", zh: "双击任务栏空白处激活 Arke");
-    gear_page("\u{E713}", title, "", vec![back(), fly::MItem::new(toggle).on(arke_click::enabled())], |i| match i {
-        0 => style_menu(),
-        1 => {
-            arke_click::toggle();
-            custom_page();
-        }
-        _ => {}
+    use arke_click::Target;
+    let current = arke_click::target();
+    gear_page("\u{E713}", title, "", vec![
+        back(),
+        fly::MItem::new(t!("Проводник Rust", "Double-click blank bar: Rust Explorer", ja: "空白をダブルクリック：Rust Explorer", pt: "Duplo clique: Rust Explorer", zh: "双击任务栏空白处：Rust 文件管理器")).on(current == Target::Explorer),
+        fly::MItem::new(t!("Arke", "Double-click blank bar: Arke", ja: "空白をダブルクリック：Arke", pt: "Duplo clique: Arke", zh: "双击任务栏空白处：Arke")).on(current == Target::Arke),
+        fly::MItem::new(t!("Отключено", "Double-click blank bar: Off", ja: "空白のダブルクリックを無効化", pt: "Desativar duplo clique", zh: "关闭任务栏空白处双击")).on(current == Target::Off),
+    ], |i| {
+        let target = match i { 1 => Target::Explorer, 2 => Target::Arke, 3 => Target::Off, _ => { style_menu(); return; } };
+        arke_click::set_target(target);
+        custom_page();
     });
 }
 

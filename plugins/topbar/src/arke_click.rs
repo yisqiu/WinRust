@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{
         OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
 };
 use windows_sys::Win32::{
@@ -16,32 +16,52 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::GetDoubleClickTime, WindowsAndMessaging::*},
 };
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Target { Explorer, Arke, Off }
+
 fn setting() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|root| PathBuf::from(root).join("topbar-arke-double-click.txt"))
+    std::env::var_os("APPDATA").map(|root| PathBuf::from(root).join("topbar-blank-double-click.txt"))
 }
 
-fn state() -> &'static AtomicBool {
-    static ENABLED: OnceLock<AtomicBool> = OnceLock::new();
-    ENABLED.get_or_init(|| {
-        AtomicBool::new(
-            setting()
-                .and_then(|path| std::fs::read_to_string(path).ok())
-                .is_none_or(|v| v.trim() != "0"),
-        )
-    })
+fn state() -> &'static AtomicU8 {
+    static TARGET: OnceLock<AtomicU8> = OnceLock::new();
+    TARGET.get_or_init(|| AtomicU8::new(match setting().and_then(|path| std::fs::read_to_string(path).ok()).as_deref().map(str::trim) {
+        Some("arke") => Target::Arke,
+        Some("off") => Target::Off,
+        _ => Target::Explorer,
+    } as u8))
 }
 
-pub(super) fn enabled() -> bool {
-    state().load(Ordering::Relaxed)
-}
-
-pub(super) fn toggle() {
-    let next = !enabled();
-    if let Some(path) = setting()
-        && std::fs::write(path, if next { "1" } else { "0" }).is_ok()
-    {
-        state().store(next, Ordering::Relaxed);
+pub(super) fn target() -> Target {
+    match state().load(Ordering::Relaxed) {
+        1 => Target::Arke,
+        2 => Target::Off,
+        _ => Target::Explorer,
     }
+}
+
+pub(super) fn set_target(target: Target) {
+    let name = match target { Target::Explorer => "explorer", Target::Arke => "arke", Target::Off => "off" };
+    if let Some(path) = setting() && std::fs::write(path, name).is_ok() {
+        state().store(target as u8, Ordering::Relaxed);
+    }
+}
+
+unsafe fn activate_explorer() {
+    let Some(exe) = std::env::var_os("ProgramFiles").map(|root| PathBuf::from(root).join(r"rust-explorer\rust-explorer.exe")) else { return; };
+    let expected = exe.to_string_lossy();
+    let class = super::wide("RustExplorer");
+    let mut hwnd = std::ptr::null_mut();
+    loop {
+        hwnd = FindWindowExW(std::ptr::null_mut(), hwnd, class.as_ptr(), std::ptr::null());
+        if hwnd.is_null() { break; }
+        if IsWindowVisible(hwnd) != 0 && super::exe_of(hwnd).eq_ignore_ascii_case(&expected) {
+            super::bring(hwnd);
+            return;
+        }
+    }
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new(&exe).arg("--activate").creation_flags(0x08000000).spawn();
 }
 
 #[derive(Clone, Copy)]
@@ -66,7 +86,8 @@ thread_local! {
 /// Called before the normal mouse handler. Buttons clear the candidate and retain their input.
 pub(super) unsafe fn press(bar: HWND, blank_left: bool, x: i32, y: i32) {
     let first = PREVIOUS.take();
-    if !blank_left || !enabled() {
+    let action = target();
+    if !blank_left || action == Target::Off {
         return;
     }
     let second = Click {
@@ -87,6 +108,7 @@ pub(super) unsafe fn press(bar: HWND, blank_left: bool, x: i32, y: i32) {
         PREVIOUS.set(Some(second));
         return;
     }
+    if action == Target::Explorer { activate_explorer(); return; }
     let mut point = POINT { x, y };
     if ClientToScreen(bar, &mut point) != 0 {
         let _ = std::thread::Builder::new()
