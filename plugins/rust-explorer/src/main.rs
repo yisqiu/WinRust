@@ -22,6 +22,7 @@ use std::{cell::RefCell, env, fs, os::windows::fs::MetadataExt, path::{Path, Pat
 use winrust_common::{t, tf};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::{GetStockObject, InvalidateRect, ScreenToClient}, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL}, Shell::*, WindowsAndMessaging::*}};
 
+mod folder_watch;
 mod workspace;
 mod workspace_config;
 mod rail_history;
@@ -1203,6 +1204,7 @@ fn load(h: HWND, dir: PathBuf) {
 
 fn apply_rows(h: HWND, dir: PathBuf, mut rows: Vec<Row>) {
     if !desk() {
+        folder_watch::follow(h, PANE.get(), &dir);
         workspace::discard_type_filter(PANE.get());
         folder_sizes::new_listing(PANE.get());
         full_search::cancel(PANE.get());
@@ -2622,6 +2624,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_CLOSE if RESIDENT.load(Relaxed) && wp != RESIDENT_MAGIC => {
+                folder_watch::close(h);
                 workspace_config::flush_history();
                 save_place(h);
                 ShowWindow(h, SW_HIDE);
@@ -2997,6 +3000,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             // a click on the desktop itself, not on the icon list (which has its own NM_RCLICK menu): icons hidden, or
             // a secondary monitor, where the list does not reach (#125)
             WM_CONTEXTMENU if desk() && (icons_hidden() || wp as HWND == h) => { bg_menu(h); 0 }
+            folder_watch::CHANGED if !desk() => { folder_watch::notify(h, wp, lp as usize); 0 }
+            WM_TIMER if !desk() && folder_watch::timer(h, wp) => 0,
             WM_DESKCHANGED => { SetTimer(h, 8, 300, None); 0 } // debounce
             // waits out a drag or an open name box
             WM_TIMER if desk() && wp == 8 => {
@@ -3018,7 +3023,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             // Alt+F4 on the desktop or its icon list (Windows passes it up to us) ends up here. Like Explorer's desktop it
             // offers to shut down; DefWindowProcW would destroy the desktop, wallpaper and icons included (#189)
             WM_CLOSE if desk() => { power::ask(); 0 }
-            WM_DESTROY => { if !desk() { workspace_config::flush_history(); save_place(h); } shellwin::revoke(); PostQuitMessage(0); 0 }
+            WM_DESTROY => { if !desk() { folder_watch::close(h); workspace_config::flush_history(); save_place(h); } shellwin::revoke(); PostQuitMessage(0); 0 }
             _ => DefWindowProcW(h, m, wp, lp),
         }
     }
