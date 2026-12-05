@@ -550,14 +550,19 @@ fn rank_hit(rec:u32,n:&str,terms:&[String])->Option<(u8,u8,usize,u32)> {
     Some((!(n.ends_with(".lnk")||n.ends_with(".exe")) as u8,rank,n.len(),rec))
 }
 
-fn rank_paths(idx:&Index,drive:char,mut hits:Vec<(u8,u8,usize,u32)>)->(Vec<(u32,String)>,usize) {
-    let total = hits.len();
-    // shortcut: ties beyond the best CAND candidates are cut in arbitrary order; raise CAND if that ever shows.
+type RankHit = (u8,u8,usize,u32);
+
+fn trim_rank_candidates(hits:&mut Vec<RankHit>) {
     const CAND: usize = 1000;
     if hits.len() > CAND {
         hits.select_nth_unstable(CAND - 1);
         hits.truncate(CAND);
     }
+}
+
+fn rank_paths(idx:&Index,drive:char,mut hits:Vec<(u8,u8,usize,u32)>)->(Vec<(u32,String)>,usize) {
+    let total = hits.len();
+    trim_rank_candidates(&mut hits);
     // Order: Start Menu apps, other shortcuts (.lnk), .exe files, everything else; inside a tier by name match rank;
     // ties: OS component stores (WinSxS, WindowsApps) last, then shorter paths first.
     let mut paths: Vec<(u8, u8, u8, usize, String,u32)> = hits
