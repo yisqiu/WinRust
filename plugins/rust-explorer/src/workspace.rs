@@ -2165,6 +2165,16 @@ unsafe fn open_shortcut(h: HWND, shelf: usize, row: usize, right: bool) {
     }
     if shelf == 0 && let Some(RailRow::Place(entry)) = with(|w| w.rail_rows.get(row).cloned()).flatten() {
         if let Some(path) = entry.path {
+            if is_pc(&path) || path.is_dir() {
+                if right { open_right(h, path, false); } else { load(h, path); }
+            } else {
+                warn(h, "\u{6b64}\u{76ee}\u{5f55}\u{5f53}\u{524d}\u{4e0d}\u{53ef}\u{8bbf}\u{95ee}");
+            }
+        }
+        return;
+    }
+    if let Some(entry) = shortcut(shelf, row) {
+        if let Some(path) = entry.path {
             open_favorite_path(h, path, right);
         } else if shelf == 1 {
             let mut point: POINT = std::mem::zeroed();
