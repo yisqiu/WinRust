@@ -2673,7 +2673,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_DRAWITEM if !desk() && workspace::draw_caption_button(h, lp) => 1,
             WM_DRAWITEM | WM_MEASUREITEM if menu::message(h, m, lp) => 1,
-            WM_INITMENUPOPUP if sh::menu_msg(m, wp, lp) => 0,
+            WM_INITMENUPOPUP => {
+                workspace::favorite_menu_open(wp as HMENU, true);
+                if sh::menu_msg(m, wp, lp) { 0 } else { DefWindowProcW(h, m, wp, lp) }
+            }
+            WM_UNINITMENUPOPUP => {
+                workspace::favorite_menu_open(wp as HMENU, false);
+                DefWindowProcW(h, m, wp, lp)
+            }
             WM_DRAWITEM | WM_MEASUREITEM if sh::menu_msg(m, wp, lp) => 1,
             WM_COMMAND if !desk() && workspace::command(h, wp & 0xffff) => 0,
             WM_LBUTTONDBLCLK if !desk() && workspace::double_click_frame(h, lp) => 0,

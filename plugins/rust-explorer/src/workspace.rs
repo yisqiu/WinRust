@@ -53,6 +53,7 @@ struct Workspace {
     favorite_scroll: i32,
     favorite_max_scroll: i32,
     favorite_press: Option<(usize, POINT)>,
+    favorite_marker: Option<(i32, i32, i32)>,
     favorite_edit: Option<(HWND, RenameTarget)>,
     shortcuts: Vec<Shortcut>,
     group: [u64; 2],
@@ -523,7 +524,7 @@ pub unsafe fn init(h: HWND) {
     let left_share = pref("pane-share").and_then(|s| s.parse::<i32>().ok()).unwrap_or(500).clamp(0, 1000);
     WORK.set(Some(Workspace {
         right, address, chrome, pairs, caption_buttons, bars: [middle, bottom],
-        favorites: Vec::new(), favorite_scroll: 0, favorite_max_scroll: 0, favorite_press: None, favorite_edit: None,
+        favorites: Vec::new(), favorite_scroll: 0, favorite_max_scroll: 0, favorite_press: None, favorite_marker: None, favorite_edit: None,
         shortcuts: Vec::new(), group: [0; 2], visible: Default::default(), drag: None, active_right: false, search: None, frames: Default::default(), splitters, hover_splitter: ptr::null_mut(), width_dip, left_share, rail_text, rail_icon, rail_rows: Vec::new(), rail_hot: None, rail_colors, drives: Vec::new(), visits: Vec::new(), resizing: None,
     }));
     in_pane(1, || {
@@ -899,6 +900,30 @@ fn favorite_insert(rects: &[RECT], x: i32, y: i32) -> (Option<usize>, bool) {
     (last, true)
 }
 
+unsafe fn favorite_marker(h: HWND, point: Option<POINT>) {
+    let marker = point.and_then(|pt| with(|w| {
+        let mut client = RECT::default();
+        GetClientRect(h, &mut client);
+        if windows_sys::Win32::Graphics::Gdi::PtInRect(&client, pt) == 0 { return None; }
+        let (row, after) = favorite_insert(&w.favorites, pt.x, pt.y + w.favorite_scroll);
+        let (r, after) = match row {
+            Some(0) if w.group[1] != 0 => (w.favorites.first().copied(), true),
+            Some(i) => (w.favorites.get(i).copied(), after),
+            None => (w.favorites.last().copied(), true),
+        };
+        let Some(r) = r else { return Some((1, ui::sc(5), client.bottom - ui::sc(5))); };
+        let half_gap = ui::sc(5) / 2;
+        let x = if after { r.right + half_gap } else { r.left - half_gap };
+        Some((x.clamp(1, (client.right - 2).max(1)), r.top - w.favorite_scroll, r.bottom - w.favorite_scroll))
+    }).flatten());
+    let Some(previous) = update(|w| std::mem::replace(&mut w.favorite_marker, marker)) else { return };
+    if marker == previous { return; }
+    let edge = ui::sc(2).max(2);
+    for (x, top, bottom) in previous.into_iter().chain(marker) {
+        InvalidateRect(h, &RECT { left: x - edge, right: x + edge + 1, top, bottom }, 0);
+    }
+}
+
 unsafe fn invalidate_favorite(h: HWND, row: usize) {
     if let Some(Some(rect)) = with(|w| w.favorites.get(row).copied().map(|mut r| {
         r.top -= w.favorite_scroll;
@@ -945,6 +970,10 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     chip(dc, r, entry.as_ref(), 2, 16, pressed.is_some_and(|(row, _)| row == i), r.bottom-r.top > ui::sc(28), false, None, None, ptr::null_mut(), editing);
                 }
             }
+            if let Some(Some((x, top, bottom))) = with(|w| w.favorite_marker) {
+                let edge = ui::sc(1).max(1);
+                ui::fill(dc, RECT { left: x - edge, right: x + edge, top, bottom }, ui::pal().accent, edge);
+            }
             SelectObject(dc, old);
             DeleteObject(font as _);
             if buffered {
@@ -968,7 +997,18 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             0
         }
+        WM_MOUSEMOVE => {
+            if GetCapture() == h && with(|w| w.favorite_press.is_some_and(|(_, start)| {
+                (x - start.x).abs() + (y - start.y).abs() > ui::sc(5)
+            })) == Some(true) {
+                favorite_marker(h, Some(POINT { x, y }));
+            } else {
+                favorite_marker(h, None);
+            }
+            0
+        }
         WM_LBUTTONUP => {
+            favorite_marker(h, None);
             if let Some(Some((row, start))) = update(|w| w.favorite_press.take()) {
                 ReleaseCapture();
                 if (x-start.x).abs() + (y-start.y).abs() <= ui::sc(5) {
@@ -984,6 +1024,7 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         WM_CAPTURECHANGED => {
+            favorite_marker(h, None);
             if let Some(Some((row, _))) = update(|w| w.favorite_press.take()) {
                 invalidate_favorite(h, row);
             }
@@ -1414,8 +1455,8 @@ unsafe fn add_items(h: HWND, shelf: usize, paths: &[PathBuf], group: bool, paren
 }
 
 struct FavoritePopupDrag {
-    owner: HWND,
     rows: Vec<(HMENU, u32, u64, u64)>,
+    open_menus: Vec<HMENU>,
     press: Option<(u64, u64, POINT)>,
     drop: Option<(u64, u64, Option<u64>, bool)>,
     dragging: bool,
@@ -1427,14 +1468,26 @@ thread_local! {
 
 impl FavoritePopupDrag {
     unsafe fn hit(&self, pt: POINT) -> Option<(u64, u64, bool)> {
-        self.rows.iter().rev().find_map(|&(menu, position, id, parent)| {
+        self.open_menus.iter().rev().find_map(|&menu| {
+            let position = MenuItemFromPoint(ptr::null_mut(), menu, pt);
+            let (_, _, id, parent) = self.rows.iter().copied()
+                .find(|&(m, i, ..)| m == menu && i as i32 == position)?;
             let mut rect = RECT::default();
-            if GetMenuItemRect(self.owner, menu, position, &mut rect) == 0 || windows_sys::Win32::Graphics::Gdi::PtInRect(&rect, pt) == 0 {
+            if GetMenuItemRect(ptr::null_mut(), menu, position as u32, &mut rect) == 0 || windows_sys::Win32::Graphics::Gdi::PtInRect(&rect, pt) == 0 {
                 return None;
             }
             Some((id, parent, pt.y >= (rect.top + rect.bottom) / 2))
         })
     }
+}
+
+pub unsafe fn favorite_menu_open(menu: HMENU, open: bool) {
+    FAVORITE_POPUP_DRAG.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            state.open_menus.retain(|&m| m != menu);
+            if open { state.open_menus.push(menu); }
+        }
+    });
 }
 
 unsafe extern "system" fn favorite_menu_filter(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1452,6 +1505,14 @@ unsafe extern "system" fn favorite_menu_filter(code: i32, wp: WPARAM, lp: LPARAM
                     state.dragging |= (msg.pt.x - origin.x).abs().max((msg.pt.y - origin.y).abs()) >= ui::sc(5);
                     if state.dragging {
                         #[cfg(debug_assertions)] ui::name_qa("favorite-menu-moving", 0);
+                        if let Some(bar) = with(|w| w.bars[1]) {
+                            let mut local = msg.pt;
+                            let marker = if WindowFromPoint(msg.pt) == bar {
+                                ScreenToClient(bar, &mut local);
+                                Some(local)
+                            } else { None };
+                            favorite_marker(bar, marker);
+                        }
                         return (true, false);
                     }
                 },
@@ -1530,12 +1591,13 @@ unsafe fn favorite_group_menu(h: HWND, group: u64, point: POINT, right: bool) {
     if !commands.is_empty() { AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null()); }
     let manage = commands.len() + 1;
     AppendMenuW(popup, MF_STRING, manage, w("管理此收藏组").as_ptr());
-    FAVORITE_POPUP_DRAG.set(Some(FavoritePopupDrag { owner: h, rows, press: None, drop: None, dragging: false }));
+    FAVORITE_POPUP_DRAG.set(Some(FavoritePopupDrag { rows, open_menus: vec![popup], press: None, drop: None, dragging: false }));
     let hook = SetWindowsHookExW(WH_MSGFILTER, Some(favorite_menu_filter), ptr::null_mut(),
         windows_sys::Win32::System::Threading::GetCurrentThreadId());
     let picked = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, h, ptr::null()) as usize;
     if !hook.is_null() { UnhookWindowsHookEx(hook); }
     let dropped = FAVORITE_POPUP_DRAG.take().and_then(|state| state.drop);
+    if let Some(bar) = with(|w| w.bars[1]) { favorite_marker(bar, None); }
     DestroyMenu(popup);
     if let Some((id, parent, neighbor, after)) = dropped {
         favorite_popup_move(h, id, parent, neighbor, after);
