@@ -3136,7 +3136,7 @@ unsafe fn browser_message_loop() {
                 let act = match msg.wParam { 0x25 => 1, 0x27 => 2, 0x0D => 3, 0x26 => 4, _ => 0 };
                 if act != 0 { PostMessageW(GetAncestor(msg.hwnd, GA_ROOT), WM_NAV, act, 0); continue; }
             }
-            if msg.message == WM_KEYDOWN && !desk() && workspace::key(GetAncestor(msg.hwnd, GA_ROOT), msg.hwnd, msg.wParam) { continue; }
+            if msg.message == WM_KEYDOWN && !desk() && workspace::key(GetAncestor(msg.hwnd, GA_ROOT), msg.hwnd, msg.wParam, msg.lParam & (1 << 30) != 0) { continue; }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

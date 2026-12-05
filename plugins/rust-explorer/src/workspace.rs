@@ -1711,11 +1711,12 @@ pub unsafe fn add_drop(h: HWND, shelf: usize, dirs: &[PathBuf], x: i32, y: i32) 
     if !dirs.is_empty() { add_items(h, shelf, dirs, false, parent); }
 }
 
-pub unsafe fn key(h: HWND, control: HWND, key: usize) -> bool {
+pub unsafe fn key(h: HWND, control: HWND, key: usize, repeated: bool) -> bool {
     let Some((right, address, rail, right_chrome, active_right)) =
         with(|w| (w.right, w.address, w.bars[0], w.chrome, w.active_right)) else { return false };
     if key == 27 && cancel_search(h) { return true; }
     if key == 0x46 && GetKeyState(0x11) < 0 {
+        if repeated || cancel_search(h) { return true; }
         let pane = filter_pane(control).or_else(|| pane_for_list(control)).unwrap_or_else(|| {
             if control == right_chrome || control == address { 1 } else { usize::from(active_right) }
         });
