@@ -366,9 +366,9 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                     regions.remove(&i);
                 }
             });
-            let reveal = clipped && NAMEHOVER.with(|hover| hover[PANE.get()].get() == Some(i));
+            let reveal = clipped && NAMEHOVER.with(|hover| hover[PANE.get()].get().is_some());
             if reveal {
-                show_name_tail(list, shown, content, cr.right, content.left + measure.right, f_name as HFONT, pal().text, listbg());
+                show_row_name_tail(list, i, shown, content, cr.right, content.left + measure.right, f_name as HFONT, pal().text, listbg());
             }
             let saved_dc = if reveal {
                 SetTextColor(dc, pal().text);
@@ -542,56 +542,60 @@ struct NameTail {
     background: u32,
 }
 thread_local! {
-    static NAME_TAIL: std::cell::RefCell<Option<NameTail>> = const { std::cell::RefCell::new(None) };
-    static NAME_TAIL_WND: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
+    static NAME_TAILS: std::cell::RefCell<HashMap<(isize, usize), (HWND, NameTail)>> = Default::default();
 }
 
 pub(crate) unsafe fn hide_name_tail(list: HWND) {
-    if NAME_TAIL.with_borrow(|tail| tail.as_ref().is_some_and(|tail| tail.list == list as isize)) {
-        NAME_TAIL.with_borrow_mut(|tail| *tail = None);
-        ShowWindow(NAME_TAIL_WND.get(), SW_HIDE);
-    }
+    let removed = NAME_TAILS.with_borrow_mut(|tails| {
+        let keys: Vec<_> = tails.keys().filter(|(owner, _)| *owner == list as isize).copied().collect();
+        keys.into_iter().filter_map(|key| tails.remove(&key).map(|(hwnd, _)| hwnd)).collect::<Vec<_>>()
+    });
+    for hwnd in removed { DestroyWindow(hwnd); }
 }
 
 pub(crate) unsafe fn show_name_tail(list: HWND, name: &str, area: RECT, client_right: i32, full_right: i32, font: HFONT, ink: u32, background: u32) {
-    if full_right <= client_right { hide_name_tail(list); return; }
+    show_row_name_tail(list, usize::MAX, name, area, client_right, full_right, font, ink, background);
+}
+
+unsafe fn show_row_name_tail(list: HWND, row: usize, name: &str, area: RECT, client_right: i32, full_right: i32, font: HFONT, ink: u32, background: u32) {
+    let key = (list as isize, row);
+    let previous = NAME_TAILS.with_borrow(|tails| tails.get(&key).map(|(hwnd, _)| *hwnd));
+    if full_right <= client_right || area.bottom <= area.top {
+        if let Some((hwnd, _)) = NAME_TAILS.with_borrow_mut(|tails| tails.remove(&key)) { DestroyWindow(hwnd); }
+        return;
+    }
     let mut point = POINT { x: client_right, y: area.top };
     ClientToScreen(list, &mut point);
     let tail = NameTail {
         list: list as isize, x: point.x, y: point.y, width: full_right - client_right,
         height: area.bottom - area.top, offset: area.left - client_right, name: name.to_owned(), ink, background,
     };
-    if NAME_TAIL.with_borrow(|current| current.as_ref() == Some(&tail)) { return; }
-    let hwnd = prepare_name_tail(list);
+    if NAME_TAILS.with_borrow(|tails| tails.get(&key).is_some_and(|(_, value)| value == &tail)) { return; }
+    let hwnd = previous.unwrap_or_else(|| prepare_name_tail(list));
     if hwnd.is_null() { return; }
     #[cfg(debug_assertions)]
-    name_qa("tail-upload-start", 0);
+    name_qa("tail-upload-start", row);
     if upload_name_tail(hwnd, &tail, font) {
         #[cfg(debug_assertions)]
-        name_qa("tail-upload-end", 0);
-        NAME_TAIL.with_borrow_mut(|current| *current = Some(tail));
+        name_qa("tail-upload-end", row);
+        NAME_TAILS.with_borrow_mut(|tails| tails.insert(key, (hwnd, tail)));
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         #[cfg(debug_assertions)]
-        name_qa("tail-show-end", 0);
+        name_qa("tail-show-end", row);
     } else {
-        hide_name_tail(list);
+        NAME_TAILS.with_borrow_mut(|tails| tails.remove(&key));
+        DestroyWindow(hwnd);
     }
 }
 
 unsafe fn prepare_name_tail(list: HWND) -> HWND {
-    let mut hwnd = NAME_TAIL_WND.get();
-    if hwnd.is_null() {
-        let instance = GetModuleHandleW(ptr::null());
-        let class = w("RxNameTail");
-        RegisterClassW(&WNDCLASSW {
-            lpfnWndProc: Some(name_tail_proc), hInstance: instance, lpszClassName: class.as_ptr(), ..std::mem::zeroed()
-        });
-        hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            class.as_ptr(), ptr::null(), WS_POPUP, 0, 0, 0, 0, GetParent(list), ptr::null_mut(), instance, ptr::null());
-        if hwnd.is_null() { return hwnd; }
-        NAME_TAIL_WND.set(hwnd);
-    }
-    hwnd
+    let instance = GetModuleHandleW(ptr::null());
+    let class = w("RxNameTail");
+    RegisterClassW(&WNDCLASSW {
+        lpfnWndProc: Some(name_tail_proc), hInstance: instance, lpszClassName: class.as_ptr(), ..std::mem::zeroed()
+    });
+    CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        class.as_ptr(), ptr::null(), WS_POPUP, 0, 0, 0, 0, GetParent(list), ptr::null_mut(), instance, ptr::null())
 }
 
 /// Owner-drawn lists may paint into a row buffer. `dx/dy` locate that buffer in the client area.
@@ -688,8 +692,7 @@ unsafe extern "system" fn name_tail_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
         WM_NCHITTEST => HTTRANSPARENT as isize,
         WM_ERASEBKGND => 1,
         WM_NCDESTROY => {
-            NAME_TAIL_WND.set(ptr::null_mut());
-            NAME_TAIL.with_borrow_mut(|tail| *tail = None);
+            NAME_TAILS.with_borrow_mut(|tails| tails.retain(|_, (window, _)| *window != hwnd));
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -773,7 +776,11 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                 (r.left..r.right).contains(&ht.pt.x) && (r.top..r.bottom).contains(&ht.pt.y))));
         let previous = NAMEHOVER.with(|hover| hover[pane].replace(hint));
         let old = ROWHOT.with(|r| r[pane].replace(i));
-        if previous != hint { hide_name_tail(h); }
+        let reveal_changed = previous.is_some() != hint.is_some();
+        if reveal_changed {
+            if hint.is_none() { hide_name_tail(h); }
+            InvalidateRect(h, ptr::null(), 0);
+        }
         if old != i {
             redraw_row(h, old);
             redraw_row(h, i);
@@ -781,10 +788,8 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                 let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 TrackMouseEvent(&mut tme);
             }
-        } else if previous != hint {
-            redraw_row(h, i);
         }
-        if previous != hint {
+        if reveal_changed {
             #[cfg(debug_assertions)]
             name_qa(if hint.is_some() { "enter-file" } else { "leave-file" }, i as usize);
             UpdateWindow(h);
@@ -798,7 +803,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         LVM_SETVIEW | LVM_SETCOLUMNWIDTH | WM_SIZE | WM_KILLFOCUS | WM_NCDESTROY) {
         hide_name_tail(h);
         let pane = usize::from(workspace::is_right(h));
-        NAMEHOVER.with(|hover| hover[pane].set(None));
+        if NAMEHOVER.with(|hover| hover[pane].replace(None).is_some()) { InvalidateRect(h, ptr::null(), 0); }
         if !matches!(m, WM_MOUSELEAVE | WM_KILLFOCUS) {
             NAME_REGIONS.with_borrow_mut(|regions| regions[pane].clear());
         }
