@@ -104,7 +104,7 @@ try {
     foreach($name in $created){try{DeleteIndex $name}catch{Write-Warning $_}}
     foreach($name in $kept){try{StopIndex $name}catch{Write-Warning $_}}
     if($replaced){
-        if(Test-Path -LiteralPath $backup){[IO.File]::Replace($backup,$exe,$null)}
+        if(Test-Path -LiteralPath $backup){[IO.File]::Replace($backup,$exe,[NullString]::Value)}
         else{Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue}
     }
     foreach($old in $existing){
