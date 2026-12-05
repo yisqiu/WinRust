@@ -1397,16 +1397,110 @@ unsafe fn add_items(h: HWND, shelf: usize, paths: &[PathBuf], group: bool, paren
     } else { refresh_bars(); }
 }
 
+struct FavoritePopupDrag {
+    owner: HWND,
+    rows: Vec<(HMENU, u32, u64, u64)>,
+    press: Option<(u64, u64, POINT)>,
+    drop: Option<(u64, u64, Option<u64>, bool)>,
+    dragging: bool,
+}
+
+thread_local! {
+    static FAVORITE_POPUP_DRAG: std::cell::RefCell<Option<FavoritePopupDrag>> = const { std::cell::RefCell::new(None) };
+}
+
+impl FavoritePopupDrag {
+    unsafe fn hit(&self, pt: POINT) -> Option<(u64, u64, bool)> {
+        self.rows.iter().rev().find_map(|&(menu, position, id, parent)| {
+            let mut rect = RECT::default();
+            if GetMenuItemRect(self.owner, menu, position, &mut rect) == 0 || windows_sys::Win32::Graphics::Gdi::PtInRect(&rect, pt) == 0 {
+                return None;
+            }
+            Some((id, parent, pt.y >= (rect.top + rect.bottom) / 2))
+        })
+    }
+}
+
+unsafe extern "system" fn favorite_menu_filter(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == MSGF_MENU as i32 {
+        let msg = &*(lp as *const MSG);
+        let (swallow, close) = FAVORITE_POPUP_DRAG.with_borrow_mut(|state| {
+            let Some(state) = state else { return (false, false) };
+            match msg.message {
+                WM_LBUTTONDOWN => {
+                    state.press = state.hit(msg.pt).map(|(id, parent, _)| (id, parent, msg.pt));
+                    state.dragging = false;
+                    #[cfg(debug_assertions)] ui::name_qa("favorite-menu-down", state.press.map_or(0, |(id, ..)| id as usize));
+                }
+                WM_MOUSEMOVE => if let Some((_, _, origin)) = state.press {
+                    state.dragging |= (msg.pt.x - origin.x).abs().max((msg.pt.y - origin.y).abs()) >= ui::sc(5);
+                    if state.dragging {
+                        #[cfg(debug_assertions)] ui::name_qa("favorite-menu-moving", 0);
+                        return (true, false);
+                    }
+                },
+                WM_LBUTTONUP => if let Some((id, parent, origin)) = state.press.take() {
+                    #[cfg(debug_assertions)] ui::name_qa("favorite-menu-up", id as usize);
+                    let moved = (msg.pt.x - origin.x).abs().max((msg.pt.y - origin.y).abs()) >= ui::sc(5);
+                    if state.dragging || moved {
+                        let shelf = with(|w| (w.bars[1], w.group[1]));
+                        if let Some((bar, dest)) = shelf {
+                            if WindowFromPoint(msg.pt) == bar {
+                                let (row, after) = hit_shelf(bar, 1, msg.pt);
+                                let neighbor = row.and_then(|i| shortcut(1, i));
+                                if neighbor.as_ref().is_none_or(|s| s.id != id) && dest != id {
+                                    state.drop = Some((id, dest, neighbor.map(|s| s.id), after));
+                                }
+                            } else if let Some((other, group, after)) = state.hit(msg.pt) {
+                                if other != id && group == parent {
+                                    state.drop = Some((id, parent, Some(other), after));
+                                }
+                            }
+                        }
+                        return (true, true);
+                    }
+                },
+                _ => {}
+            }
+            (false, false)
+        });
+        if close { EndMenu(); }
+        if swallow { return 1; }
+    }
+    CallNextHookEx(ptr::null_mut(), code, wp, lp)
+}
+
+unsafe fn favorite_popup_move(h: HWND, id: u64, parent: u64, neighbor: Option<u64>, after: bool) {
+    if update(|w| {
+        let mut ancestor = parent;
+        while ancestor != 0 {
+            if ancestor == id { return false; }
+            ancestor = w.shortcuts.iter().find(|s| s.id == ancestor).map_or(0, |s| s.parent);
+        }
+        let Some(old) = w.shortcuts.iter().position(|s| s.id == id) else { return false };
+        let mut moved = w.shortcuts.remove(old);
+        moved.parent = parent;
+        let new = neighbor.and_then(|id| w.shortcuts.iter().position(|s| s.id == id))
+            .map_or(w.shortcuts.len(), |i| i + usize::from(after));
+        w.shortcuts.insert(new, moved);
+        true
+    }) == Some(true) {
+        save(h);
+        refresh_bars();
+    }
+}
+
 unsafe fn favorite_group_menu(h: HWND, group: u64, point: POINT, right: bool) {
-    fn append(parent: HMENU, group: u64, all: &[Shortcut], commands: &mut Vec<Shortcut>) {
-        for item in all.iter().filter(|s| s.shelf == 1 && s.parent == group) {
+    fn append(parent: HMENU, group: u64, all: &[Shortcut], commands: &mut Vec<Shortcut>, rows: &mut Vec<(HMENU, u32, u64, u64)>) {
+        for (i, item) in all.iter().filter(|s| s.shelf == 1 && s.parent == group).enumerate() {
+            rows.push((parent, i as u32, item.id, group));
             unsafe {
                 if item.path.is_some() {
                     commands.push(item.clone());
                     AppendMenuW(parent, MF_STRING, commands.len(), w(&item.label).as_ptr());
                 } else {
                     let menu = CreatePopupMenu();
-                    append(menu, item.id, all, commands);
+                    append(menu, item.id, all, commands, rows);
                     AppendMenuW(parent, MF_POPUP, menu as usize, w(&item.label).as_ptr());
                 }
             }
@@ -1415,13 +1509,21 @@ unsafe fn favorite_group_menu(h: HWND, group: u64, point: POINT, right: bool) {
     let items = with(|w| w.shortcuts.clone()).unwrap_or_default();
     let popup = CreatePopupMenu();
     let mut commands = Vec::new();
-    append(popup, group, &items, &mut commands);
+    let mut rows = Vec::new();
+    append(popup, group, &items, &mut commands, &mut rows);
     if !commands.is_empty() { AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null()); }
     let manage = commands.len() + 1;
     AppendMenuW(popup, MF_STRING, manage, w("管理此收藏组").as_ptr());
+    FAVORITE_POPUP_DRAG.set(Some(FavoritePopupDrag { owner: h, rows, press: None, drop: None, dragging: false }));
+    let hook = SetWindowsHookExW(WH_MSGFILTER, Some(favorite_menu_filter), ptr::null_mut(),
+        windows_sys::Win32::System::Threading::GetCurrentThreadId());
     let picked = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, h, ptr::null()) as usize;
+    if !hook.is_null() { UnhookWindowsHookEx(hook); }
+    let dropped = FAVORITE_POPUP_DRAG.take().and_then(|state| state.drop);
     DestroyMenu(popup);
-    if picked == manage {
+    if let Some((id, parent, neighbor, after)) = dropped {
+        favorite_popup_move(h, id, parent, neighbor, after);
+    } else if picked == manage {
         update(|w| w.group[1] = group);
         refresh_bars();
     } else if let Some(path) = picked.checked_sub(1).and_then(|i| commands.get(i)).and_then(|s| s.path.clone()) {
