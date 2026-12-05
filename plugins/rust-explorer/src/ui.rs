@@ -270,7 +270,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     let cd = &*(lp as *const NMLVCUSTOMDRAW);
     let list = cd.nmcd.hdr.hwndFrom;
     if (pane_for_list(list).is_some() && SendMessageW(list, LVM_GETVIEW, 0, 0) != LV_VIEW_DETAILS as isize)
-        || ST.with(|c| c.try_borrow().map_or(true, |s| s.thumbs)) { return CDRF_DODEFAULT as isize; }
+        || (!searching() && ST.with(|c| c.try_borrow().map_or(true, |s| s.thumbs))) { return CDRF_DODEFAULT as isize; }
     let dc = cd.nmcd.hdc;
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
@@ -329,7 +329,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let focus = GetFocus() == list;
             // columns from the header widths (left of the row = minus the horizontal scroll)
             let head = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
-            let cols: [RECT; 4] = std::array::from_fn(|k| {
+            let cols: [RECT; 5] = std::array::from_fn(|k| {
                 let mut cell: RECT = std::mem::zeroed();
                 SendMessageW(head, HDM_GETITEMRECT, k, &mut cell as *mut _ as isize);
                 rc(cell.left + r.left, r.top, cell.right + r.left, r.bottom)
@@ -383,7 +383,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 0
             };
             let dir = cur_dir();
-            if is_pc(&dir) {
+            if !searching() && is_pc(&dir) {
                 SelectObject(dc, f_det as HFONT);
                 paint_drive_space(dc, GetParent(list), p, rc(cols[3].left + sc(6), r.top, cr.right - sc(20), r.bottom));
                 if saved_dc != 0 { RestoreDC(dc, saved_dc); }
@@ -399,6 +399,12 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 folder_sizes::folder_text(GetParent(list), PANE.get(), &dir, &name, time)
             } else { size_text(size) };
             text(dc, &bytes, rc(cols[3].left, r.top, cols[3].right - sc(9), r.bottom), dim, DT_RIGHT);
+            if searching() && cols[4].right > cols[4].left + sc(14) {
+                SetTextColor(dc, dim);
+                let mut rect = rc(cols[4].left + sc(9), r.top, cols[4].right - sc(5), r.bottom);
+                DrawTextW(dc, w(&dir.join(&name).to_string_lossy()).as_ptr(), -1, &mut rect,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS | DT_NOPREFIX);
+            }
             if saved_dc != 0 { RestoreDC(dc, saved_dc); }
             SelectObject(dc, of);
             CDRF_SKIPDEFAULT as isize
@@ -460,12 +466,13 @@ pub unsafe fn fit_rail_columns(list: HWND) {
 }
 
 pub unsafe fn compact_columns(list: HWND) {
-    let order = [0i32, 3, 1, 2];
+    col(list, 4, t!("Путь к файлу", "File path", ja: "ファイルパス", pt: "Caminho do arquivo", zh: "文件地址"), 0, false);
+    let order = [0i32, 3, 1, 2, 4];
     SendMessageW(list, LVM_SETCOLUMNORDERARRAY, order.len(), order.as_ptr() as isize);
     fit_columns(list);
 }
 
-/// Fit the three visible columns inside the client, reserving room for the vertical scrollbar.
+/// Fit the visible columns inside the client, reserving room for the vertical scrollbar.
 pub unsafe fn fit_columns(list: HWND) {
     fit_columns_for_layout(list, true);
 }
@@ -474,9 +481,11 @@ pub unsafe fn fit_columns_for_layout(list: HWND, redraw: bool) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
     let width = (cr.right - sc(16)).max(0);
+    let search = pane_for_list(list).is_some_and(|pane| workspace::search_pane() == Some(pane));
     let size = (width / 5).min(sc(84));
     let date = (width * 31 / 100).min(sc(155));
-    let widths = [(0, width - size - date), (1, date), (2, 0), (3, size)];
+    let path = if search { (width - size - date) * 5 / 8 } else { 0 };
+    let widths = [(0, width - size - date - path), (1, date), (2, 0), (3, size), (4, path)];
     let changed = widths.map(|(col, width)| SendMessageW(list, LVM_GETCOLUMNWIDTH, col, 0) != width as isize);
     if !changed.contains(&true) { return; }
     let visible = GetWindowLongW(list, GWL_STYLE) as u32 & WS_VISIBLE != 0;

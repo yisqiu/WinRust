@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+<defs>
+<linearGradient id="bgB" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FF2D7A"/><stop offset="1" stop-color="#FF8A00"/></linearGradient>
+<linearGradient id="bolt" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7CF9FF"/><stop offset="1" stop-color="#00B7FF"/></linearGradient>
+<clipPath id="cb"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath></defs>
+<rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bgB)"/>
+<circle cx="200" cy="56" r="90" fill="#fff" opacity=".08" clip-path="url(#cb)"/>
+<path d="M44 84 Q44 66 62 66 L104 66 Q116 66 122 76 L130 88 L194 88 Q212 88 212 106 L212 180 Q212 198 194 198 L62 198 Q44 198 44 180Z" fill="#fff"/>
+<path d="M44 108 L212 108" stroke="#FFD0E0" stroke-width="6"/>
+<path d="M142 84 L92 152 L126 152 L110 214 L172 132 L136 132 L156 84Z" fill="url(#bolt)" stroke="#0A2A6B" stroke-width="7" stroke-linejoin="round"/>
+</svg>

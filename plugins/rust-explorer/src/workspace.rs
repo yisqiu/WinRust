@@ -1119,7 +1119,15 @@ pub unsafe fn begin_search(h: HWND, pane: usize) {
     }
     close_type_filter(pane);
     if update(|w| w.search = Some(SearchSession { pane, rows: None })).is_none() { return; }
-    in_pane(pane, || ui::set_search(Some(String::new())));
+    in_pane(pane, || {
+        ui::set_search(Some(String::new()));
+        let (list, thumbs) = ST.with_borrow(|p| (p.list, p.thumbs));
+        if thumbs {
+            ui::row_height(list, true);
+            put(list, LVM_SETVIEW, LV_VIEW_DETAILS as usize, 0);
+        }
+        ui::fit_columns(list);
+    });
     focus_pane(h, pane == 1);
     relayout(h);
     let chrome = in_pane(pane, || ST.with_borrow(|p| p.tab));
@@ -1144,7 +1152,15 @@ unsafe fn end_search(h: HWND, pane: usize) -> Option<SearchSession> {
         w.search.take()
     }).flatten()?;
     full_search::cancel(pane);
-    in_pane(pane, || ui::set_search(None));
+    in_pane(pane, || {
+        ui::set_search(None);
+        let (list, thumbs) = ST.with_borrow(|p| (p.list, p.thumbs));
+        if thumbs {
+            ui::row_height(list, false);
+            put(list, LVM_SETVIEW, LV_VIEW_ICON as usize, 0);
+        }
+        ui::fit_columns(list);
+    });
     relayout(h);
     let chrome = in_pane(pane, || ST.with_borrow(|p| p.tab));
     ui::place_edit(chrome);
