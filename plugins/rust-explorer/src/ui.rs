@@ -884,7 +884,7 @@ unsafe fn toolbar_menu(chrome: HWND) {
     }
     let mut point: POINT = std::mem::zeroed();
     GetCursorPos(&mut point);
-    let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, h, ptr::null()) as usize;
+    let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NOANIMATION, point.x, point.y, 0, h, ptr::null()) as usize;
     DestroyMenu(m);
     if let Some((col, asc)) = match id {
         4260 => Some((0, asc)), 4261 => Some((1, asc)), 4262 => Some((3, asc)),
@@ -1202,7 +1202,7 @@ pub unsafe fn paint_status(h: HWND) {
     DeleteObject(bg);
     winrust_common::style::backdrop(dc, strip, sc(100) as f32 / 100.0);
     fill(dc, rc(0, strip.top, cr.right, strip.top + 1), pal().line, 0); // hairline above the status line
-    let snap = ST.with(|c| {
+    let snap = in_pane(workspace::active_pane(), || ST.with(|c| {
         c.try_borrow().ok().map(|s| {
             // selected count and the total size of the selected files
             let (mut n, mut bytes, mut i) = (0usize, 0u64, -1isize);
@@ -1217,7 +1217,7 @@ pub unsafe fn paint_status(h: HWND) {
             }
             (s.rows.iter().filter(|r| !r.hdr).count(), n, bytes, folder.filter(|_| n == 1))
         })
-    });
+    }));
     if let Some((n, sel, bytes, folder)) = snap {
         let selected = |s: usize| tf!("выбрано: {}", "{} selected", ja: "{} 個選択", pt: "{} selecionado(s)", zh: "已选择 {} 项", s);
         let left = match (sel, bytes) {

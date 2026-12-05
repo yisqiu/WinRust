@@ -54,6 +54,8 @@ struct Workspace {
     favorite_max_scroll: i32,
     favorite_press: Option<(usize, POINT)>,
     favorite_marker: Option<(i32, i32, i32)>,
+    /// Group chip a dragged favourite would drop into (drawn with an accent frame).
+    favorite_target: Option<usize>,
     favorite_edit: Option<(HWND, RenameTarget)>,
     shortcuts: Vec<Shortcut>,
     group: [u64; 2],
@@ -216,8 +218,7 @@ unsafe extern "system" fn pairs_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 let ix = cell.left + ui::sc(5);
                 ui::fill(dc, RECT { left: ix, top: cy - ui::sc(6), right: ix + ui::sc(7), bottom: cy + 1 }, gold, ui::sc(2));
                 ui::fill(dc, RECT { left: ix, top: cy - ui::sc(4), right: ix + ui::sc(15), bottom: cy + ui::sc(6) }, gold, ui::sc(2));
-                let prefix = if pane == 0 { t!("Л", "L", ja: "左", pt: "E", zh: "左") } else { t!("П", "R", ja: "右", pt: "D", zh: "右") };
-                ui::text(dc, &format!("{prefix} · {}", labels[index + first][pane]),
+                ui::text(dc, &format!("{}", labels[index + first][pane]),
                     RECT { left: cell.left + ui::sc(26), right: cell.right - ui::sc(4), ..cell },
                     if selected { pal.text } else { pal.dim }, DT_LEFT);
             }
@@ -268,7 +269,7 @@ unsafe extern "system" fn pairs_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             }
             let mut cursor: POINT = std::mem::zeroed();
             GetCursorPos(&mut cursor);
-            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD, cursor.x, cursor.y, 0, owner, ptr::null()) as usize;
+            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NOANIMATION, cursor.x, cursor.y, 0, owner, ptr::null()) as usize;
             DestroyMenu(menu);
             if chosen > 0 { PostMessageW(owner, ui::WM_UI, 1, (chosen - 1) as isize); }
         }
@@ -550,11 +551,12 @@ pub unsafe fn init(h: HWND) {
     });
     for (i, button) in caption_buttons.into_iter().enumerate() {
         SetWindowLongPtrW(button, GWLP_ID, (CAPTION_FIRST + i) as isize);
+        SetWindowSubclass(button, Some(caption_mouse), 9, 0); // hover highlight, like the system caption buttons
     }
     let left_share = pref("pane-share").and_then(|s| s.parse::<i32>().ok()).unwrap_or(500).clamp(0, 1000);
     WORK.set(Some(Workspace {
         right, address, chrome, pairs, caption_buttons, bars: [middle, bottom],
-        favorites: Vec::new(), favorite_scroll: 0, favorite_max_scroll: 0, favorite_press: None, favorite_marker: None, favorite_edit: None,
+        favorites: Vec::new(), favorite_scroll: 0, favorite_max_scroll: 0, favorite_press: None, favorite_marker: None, favorite_target: None, favorite_edit: None,
         shortcuts: Vec::new(), group: [0; 2], visible: Default::default(), drag: None, active_right: false, search: None, frames: Default::default(), splitters, hover_splitter: ptr::null_mut(), width_dip, left_share, rail_text, rail_icon, rail_rows: Vec::new(), rail_hot: None, rail_colors, drives: Vec::new(), visits: Vec::new(), resizing: None,
     }));
     in_pane(1, || {
@@ -702,9 +704,13 @@ pub unsafe fn layout(cw: i32, ch: i32) -> bool {
     true
 }
 
+/// The pane the user works in (0 left, 1 right): the status line counts its rows.
+pub fn active_pane() -> usize { usize::from(with(|w| w.active_right).unwrap_or(false)) }
+
 pub unsafe fn focus_pane(h: HWND, right: bool) {
     if update(|w| std::mem::replace(&mut w.active_right, right)).is_some_and(|was| was != right) {
         InvalidateRect(h, ptr::null(), 0);
+        ui::status_dirty(GetAncestor(h, GA_ROOT));
         redraw_pairs();
         if let Some(splitters) = with(|w| w.splitters) {
             for splitter in splitters { InvalidateRect(splitter, ptr::null(), 0); }
@@ -931,8 +937,26 @@ fn favorite_insert(rects: &[RECT], x: i32, y: i32) -> (Option<usize>, bool) {
     (last, true)
 }
 
-unsafe fn favorite_marker(h: HWND, point: Option<POINT>) {
-    let marker = point.and_then(|pt| with(|w| {
+/// The chip under client point (x, y) that favourite `id` would drop onto: a group (`id` goes into it) or
+/// another folder (both go into a new group). Only the middle half of a chip counts, its edges still reorder.
+fn favorite_into(x: i32, y: i32, id: u64) -> Option<(usize, u64)> {
+    let row = favorite_hit(x, y)?;
+    let r = with(|w| w.favorites.get(row).copied()).flatten()?;
+    let quarter = (r.right - r.left) / 4;
+    if x < r.left + quarter || x >= r.right - quarter { return None; }
+    let target = shortcut(1, row).filter(|s| s.id != id)?;
+    if target.path.is_some() { return Some((row, target.id)); }
+    if favorite_within(target.id, id) { return None; }
+    let current = with(|w| w.shortcuts.iter().find(|s| s.id == id).map_or(0, |s| s.parent)).unwrap_or(0);
+    (current != target.id).then_some((row, target.id))
+}
+
+unsafe fn favorite_marker(h: HWND, point: Option<POINT>, id: u64) {
+    let into = point.and_then(|pt| favorite_into(pt.x, pt.y, id)).map(|(row, _)| row);
+    if let Some(old) = update(|w| std::mem::replace(&mut w.favorite_target, into)) {
+        if old != into { for row in old.into_iter().chain(into) { invalidate_favorite(h, row); } }
+    }
+    let marker = point.filter(|_| into.is_none()).and_then(|pt| with(|w| {
         let mut client = RECT::default();
         GetClientRect(h, &mut client);
         if windows_sys::Win32::Graphics::Gdi::PtInRect(&client, pt) == 0 { return None; }
@@ -994,7 +1018,7 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     let editing = entry.as_ref().is_some_and(|s| with(|w| matches!(
                         w.favorite_edit.as_ref(), Some((_, RenameTarget::Shortcut(id))) if *id == s.id
                     )).unwrap_or(false));
-                    if editing {
+                    if editing || with(|w| w.favorite_target == Some(i)) == Some(true) {
                         ui::fill(dc, r, ui::pal().accent, ui::sc(7));
                         r = RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 };
                     }
@@ -1032,14 +1056,15 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if GetCapture() == h && with(|w| w.favorite_press.is_some_and(|(_, start)| {
                 (x - start.x).abs() + (y - start.y).abs() > ui::sc(5)
             })) == Some(true) {
-                favorite_marker(h, Some(POINT { x, y }));
+                let id = with(|w| w.favorite_press.map(|(row, _)| row)).flatten().and_then(|row| shortcut(1, row)).map_or(0, |s| s.id);
+                favorite_marker(h, Some(POINT { x, y }), id);
             } else {
-                favorite_marker(h, None);
+                favorite_marker(h, None, 0);
             }
             0
         }
         WM_LBUTTONUP => {
-            favorite_marker(h, None);
+            favorite_marker(h, None, 0);
             if let Some(Some((row, start))) = update(|w| w.favorite_press.take()) {
                 ReleaseCapture();
                 if (x-start.x).abs() + (y-start.y).abs() <= ui::sc(5) {
@@ -1055,7 +1080,7 @@ unsafe extern "system" fn favorites_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         WM_CAPTURECHANGED => {
-            favorite_marker(h, None);
+            favorite_marker(h, None, 0);
             if let Some(Some((row, _))) = update(|w| w.favorite_press.take()) {
                 invalidate_favorite(h, row);
             }
@@ -1165,6 +1190,7 @@ unsafe fn end_favorite_rename(owner: HWND, commit: bool) {
     let font = if parent != owner { put(edit, WM_GETFONT, 0, 0) } else { 0 };
     DestroyWindow(edit);
     if font != 0 { DeleteObject(font as _); }
+    if class_is(parent, MENU_RENAME_CLASS) { DestroyWindow(parent); }
     refresh_bars();
 }
 
@@ -1281,6 +1307,7 @@ pub unsafe fn start_type(h: HWND, pane: usize, c: WPARAM) -> bool {
     if is_pc(&dir) || dir.as_os_str().is_empty() { return false; }
     let (edit, open) = in_pane(pane, || ST.with_borrow(|p| (p.filter_edit, p.filter_rows.is_some())));
     if edit.is_null() { return false; }
+    focus_pane(h, pane == 1); // typing into a pane makes it the one the status line counts
     if !open {
         let base = in_pane(pane, || ST.with_borrow(|st| st.rows.clone()));
         SetWindowTextW(edit, w("").as_ptr());
@@ -1318,6 +1345,7 @@ unsafe fn apply_typed_filter(pane: usize, query: &str) {
         put(list, LVM_SETITEMSTATE, usize::MAX, &clear as *const _ as isize);
         put(list, LVM_SETITEMCOUNT, n, 0);
         InvalidateRect(list, ptr::null(), 1);
+        ui::status_dirty(GetAncestor(list, GA_ROOT)); // the count follows the filter
     });
 }
 
@@ -1486,29 +1514,173 @@ unsafe fn add_items(h: HWND, shelf: usize, paths: &[PathBuf], group: bool, paren
 }
 
 struct FavoritePopupDrag {
+    /// (menu, position, shortcut id, group the menu lists) for every shortcut row.
     rows: Vec<(HMENU, u32, u64, u64)>,
+    /// Every popup we built and the group it lists (empty groups included).
+    menus: Vec<(HMENU, u64)>,
     open_menus: Vec<HMENU>,
     press: Option<(u64, u64, POINT)>,
     drop: Option<(u64, u64, Option<u64>, bool)>,
     dragging: bool,
+    /// Right-click or F2 on a row: (id, row rectangle on screen, rename at once).
+    action: Option<(u64, RECT, bool)>,
+    line: HWND,
+    /// Translucent box over a group row: "drop into this group".
+    target: HWND,
+}
+
+/// `group` is `id` itself or lies somewhere inside it.
+fn favorite_within(mut group: u64, id: u64) -> bool {
+    while group != 0 {
+        if group == id { return true; }
+        group = with(|w| w.shortcuts.iter().find(|s| s.id == group).map_or(0, |s| s.parent)).unwrap_or(0);
+    }
+    false
 }
 
 thread_local! {
     static FAVORITE_POPUP_DRAG: std::cell::RefCell<Option<FavoritePopupDrag>> = const { std::cell::RefCell::new(None) };
 }
 
+const MENU_LINE_CLASS: &str = "RxMenuDropLine";
+const MENU_RENAME_CLASS: &str = "RxMenuRename";
+const MENU_RENAME_COMMIT: u32 = WM_APP + 0x31;
+
+unsafe fn class_is(h: HWND, class: &str) -> bool {
+    let mut name = [0u16; 64];
+    let n = GetClassNameW(h, name.as_mut_ptr(), name.len() as i32);
+    n > 0 && String::from_utf16_lossy(&name[..n as usize]) == class
+}
+
+/// Visible popup-menu windows of this thread, topmost first.
+unsafe fn menu_windows() -> Vec<HWND> {
+    unsafe extern "system" fn visit(h: HWND, lp: LPARAM) -> i32 {
+        if IsWindowVisible(h) != 0 && class_is(h, "#32768") { (*(lp as *mut Vec<HWND>)).push(h); }
+        1
+    }
+    let mut found: Vec<HWND> = Vec::new();
+    EnumThreadWindows(windows_sys::Win32::System::Threading::GetCurrentThreadId(), Some(visit), &mut found as *mut _ as LPARAM);
+    found
+}
+
 impl FavoritePopupDrag {
-    unsafe fn hit(&self, pt: POINT) -> Option<(u64, u64, bool)> {
-        self.open_menus.iter().rev().find_map(|&menu| {
-            let position = MenuItemFromPoint(ptr::null_mut(), menu, pt);
-            let (_, _, id, parent) = self.rows.iter().copied()
-                .find(|&(m, i, ..)| m == menu && i as i32 == position)?;
-            let mut rect = RECT::default();
-            if GetMenuItemRect(ptr::null_mut(), menu, position as u32, &mut rect) == 0 || windows_sys::Win32::Graphics::Gdi::PtInRect(&rect, pt) == 0 {
-                return None;
-            }
-            Some((id, parent, pt.y >= (rect.top + rect.bottom) / 2))
+    /// One of our popups under `pt`: its menu handle and the group it lists.
+    unsafe fn menu_at(&self, pt: POINT) -> Option<(HMENU, u64)> {
+        menu_windows().into_iter().find_map(|hwnd| {
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r) == 0 || windows_sys::Win32::Graphics::Gdi::PtInRect(&r, pt) == 0 { return None; }
+            let menu = SendMessageW(hwnd, 0x01E1 /* MN_GETHMENU */, 0, 0) as HMENU;
+            self.menus.iter().find(|&&(m, _)| m == menu).copied()
         })
+    }
+
+    /// Shortcut rows of `menu` with their screen rectangles, in menu order.
+    unsafe fn row_rects(&self, menu: HMENU) -> Vec<(u64, u32, RECT)> {
+        let mut rows: Vec<_> = self.rows.iter().filter(|r| r.0 == menu).map(|r| (r.2, r.1)).collect();
+        rows.sort_by_key(|r| r.1);
+        rows.into_iter().filter_map(|(id, i)| {
+            let mut r = RECT::default();
+            (GetMenuItemRect(ptr::null_mut(), menu, i, &mut r) != 0).then_some((id, i, r))
+        }).collect()
+    }
+
+    /// The shortcut row exactly under `pt`.
+    unsafe fn row_at(&self, pt: POINT) -> Option<(u64, u64, RECT)> {
+        let (menu, group) = self.menu_at(pt)?;
+        self.row_rects(menu).into_iter()
+            .find(|(_, _, r)| windows_sys::Win32::Graphics::Gdi::PtInRect(r, pt) != 0)
+            .map(|(id, _, r)| (id, group, r))
+    }
+
+    /// Where dropping `id` at `pt` puts it: (group, neighbour, after, marker on screen, into a group row).
+    /// Anywhere inside one of our popups counts: gaps, the separator, "管理此收藏组" and the
+    /// border snap to the nearest row, the middle of a group row drops into that group, and an
+    /// empty group takes the item as its first child.
+    unsafe fn drop_at(&self, pt: POINT, id: u64) -> Option<(u64, Option<u64>, bool, RECT, bool)> {
+        let (menu, group) = self.menu_at(pt)?;
+        if favorite_within(group, id) { return None; }
+        let rows = self.row_rects(menu);
+        let inside = rows.iter().find(|(_, _, r)| pt.y >= r.top && pt.y < r.bottom);
+        if let Some(&(other, _, r)) = inside {
+            let third = (r.bottom - r.top) / 3;
+            let (is_group, current) = with(|w| (
+                w.shortcuts.iter().any(|s| s.id == other && s.path.is_none()),
+                w.shortcuts.iter().find(|s| s.id == id).map_or(0, |s| s.parent),
+            )).unwrap_or((false, 0));
+            if is_group && current != other && !favorite_within(other, id)
+                && pt.y >= r.top + third && pt.y < r.bottom - third {
+                return Some((other, None, true, r, true));
+            }
+        }
+        let (neighbor, after, r) = match (inside, rows.first(), rows.last()) {
+            (Some(&(other, _, r)), ..) => (Some(other), pt.y >= (r.top + r.bottom) / 2, r),
+            (None, Some(&(first, _, r)), _) if pt.y < r.top => (Some(first), false, r),
+            (None, _, Some(&(last, _, r))) => (Some(last), true, r),
+            _ => {
+                let mut r = RECT::default();
+                if GetMenuItemRect(ptr::null_mut(), menu, 0, &mut r) == 0 { return None; }
+                let mid = (r.top + r.bottom) / 2;
+                return Some((group, None, true, RECT { left: r.left + ui::sc(4), right: r.right - ui::sc(4), top: mid - 1, bottom: mid + ui::sc(2).max(2) - 1 }, false));
+            }
+        };
+        let thick = ui::sc(2).max(2);
+        let y = if after { r.bottom } else { r.top };
+        Some((group, neighbor, after, RECT { left: r.left + ui::sc(4), right: r.right - ui::sc(4), top: y - thick / 2, bottom: y - thick / 2 + thick }, false))
+    }
+
+    /// The highlighted shortcut row of the deepest open popup (for F2).
+    unsafe fn highlighted(&self) -> Option<(u64, RECT)> {
+        self.open_menus.iter().rev().find_map(|&menu| {
+            self.rows.iter().filter(|r| r.0 == menu).find_map(|&(_, i, id, _)| {
+                if GetMenuState(menu, i, MF_BYPOSITION) & MF_HILITE == 0 { return None; }
+                let mut r = RECT::default();
+                (GetMenuItemRect(ptr::null_mut(), menu, i, &mut r) != 0).then_some((id, r))
+            })
+        })
+    }
+}
+
+unsafe extern "system" fn menu_line_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => -1, // HTTRANSPARENT
+        WM_ERASEBKGND => {
+            let mut r = RECT::default();
+            GetClientRect(h, &mut r);
+            ui::fill(wp as _, r, ui::pal().accent, 0);
+            1
+        }
+        _ => DefWindowProcW(h, msg, wp, lp),
+    }
+}
+
+unsafe fn register_class(name: &str, proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT, cursor: windows_sys::core::PCWSTR) {
+    let inst = GetModuleHandleW(ptr::null());
+    let class = w(name);
+    let mut known: WNDCLASSW = std::mem::zeroed();
+    if GetClassInfoW(inst, class.as_ptr(), &mut known) == 0 {
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: class.as_ptr(),
+            hCursor: LoadCursorW(ptr::null_mut(), cursor), ..std::mem::zeroed() });
+    }
+}
+
+/// A thin accent bar floating above the popups that shows where a dragged favourite will land.
+unsafe fn menu_line(alpha: Option<u8>) -> HWND {
+    register_class(MENU_LINE_CLASS, menu_line_proc, IDC_ARROW);
+    let layered = if alpha.is_some() { WS_EX_LAYERED } else { 0 };
+    let h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | layered, w(MENU_LINE_CLASS).as_ptr(), ptr::null(),
+        WS_POPUP, 0, 0, 0, 0, ptr::null_mut(), ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null());
+    if let Some(alpha) = alpha { SetLayeredWindowAttributes(h, 0, alpha, LWA_ALPHA); }
+    h
+}
+
+unsafe fn show_menu_line(line: HWND, rect: Option<RECT>) {
+    if line.is_null() { return; }
+    match rect {
+        Some(r) => {
+            SetWindowPos(line, HWND_TOPMOST, r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(line, ptr::null(), 1);
+        }
+        None => { ShowWindow(line, SW_HIDE); }
     }
 }
 
@@ -1528,22 +1700,21 @@ unsafe extern "system" fn favorite_menu_filter(code: i32, wp: WPARAM, lp: LPARAM
             let Some(state) = state else { return (false, false) };
             match msg.message {
                 WM_LBUTTONDOWN => {
-                    state.press = state.hit(msg.pt).map(|(id, parent, _)| (id, parent, msg.pt));
+                    state.press = state.row_at(msg.pt).map(|(id, parent, _)| (id, parent, msg.pt));
                     state.dragging = false;
                     #[cfg(debug_assertions)] ui::name_qa("favorite-menu-down", state.press.map_or(0, |(id, ..)| id as usize));
                 }
-                WM_MOUSEMOVE => if let Some((_, _, origin)) = state.press {
+                WM_MOUSEMOVE => if let Some((id, _, origin)) = state.press {
                     state.dragging |= (msg.pt.x - origin.x).abs().max((msg.pt.y - origin.y).abs()) >= ui::sc(5);
                     if state.dragging {
                         #[cfg(debug_assertions)] ui::name_qa("favorite-menu-moving", 0);
-                        if let Some(bar) = with(|w| w.bars[1]) {
-                            let mut local = msg.pt;
-                            let marker = if WindowFromPoint(msg.pt) == bar {
-                                ScreenToClient(bar, &mut local);
-                                Some(local)
-                            } else { None };
-                            favorite_marker(bar, marker);
+                        let bar = with(|w| w.bars[1]).filter(|&bar| WindowFromPoint(msg.pt) == bar);
+                        if let Some(shelf) = with(|w| w.bars[1]) {
+                            favorite_marker(shelf, bar.map(|bar| { let mut local = msg.pt; ScreenToClient(bar, &mut local); local }), id);
                         }
+                        let spot = if bar.is_some() { None } else { state.drop_at(msg.pt, id) };
+                        show_menu_line(state.line, spot.filter(|d| !d.4).map(|d| d.3));
+                        show_menu_line(state.target, spot.filter(|d| d.4).map(|d| d.3));
                         return (true, false);
                     }
                 },
@@ -1551,22 +1722,39 @@ unsafe extern "system" fn favorite_menu_filter(code: i32, wp: WPARAM, lp: LPARAM
                     #[cfg(debug_assertions)] ui::name_qa("favorite-menu-up", id as usize);
                     let moved = (msg.pt.x - origin.x).abs().max((msg.pt.y - origin.y).abs()) >= ui::sc(5);
                     if state.dragging || moved {
-                        let shelf = with(|w| (w.bars[1], w.group[1]));
-                        if let Some((bar, dest)) = shelf {
-                            if WindowFromPoint(msg.pt) == bar {
+                        state.dragging = false;
+                        show_menu_line(state.line, None);
+                        show_menu_line(state.target, None);
+                        if let Some((bar, dest)) = with(|w| (w.bars[1], w.group[1])) {
+                            let mut local = msg.pt;
+                            ScreenToClient(bar, &mut local);
+                            let into = (WindowFromPoint(msg.pt) == bar).then(|| favorite_into(local.x, local.y, id)).flatten();
+                            if let Some((_, group)) = into {
+                                state.drop = Some((id, group, None, true));
+                            } else if WindowFromPoint(msg.pt) == bar {
                                 let (row, after) = hit_shelf(bar, 1, msg.pt);
                                 let neighbor = row.and_then(|i| shortcut(1, i));
                                 if neighbor.as_ref().is_none_or(|s| s.id != id) && dest != id {
                                     state.drop = Some((id, dest, neighbor.map(|s| s.id), after));
                                 }
-                            } else if let Some((other, group, after)) = state.hit(msg.pt) {
-                                if other != id {
-                                    state.drop = Some((id, group, Some(other), after));
+                            } else if let Some((group, neighbor, after, ..)) = state.drop_at(msg.pt, id) {
+                                if neighbor != Some(id) {
+                                    state.drop = Some((id, group, neighbor, after));
                                 }
                             }
                         }
+                        #[cfg(debug_assertions)] ui::name_qa("favorite-menu-drop", state.drop.map_or(0, |(_, g, ..)| g as usize));
                         return (true, true);
                     }
+                },
+                WM_RBUTTONDOWN => if state.row_at(msg.pt).is_some() { return (true, false); },
+                WM_RBUTTONUP => if let Some((id, _, r)) = state.row_at(msg.pt) {
+                    state.action = Some((id, r, false));
+                    return (true, true);
+                },
+                WM_KEYDOWN if msg.wParam == 0x71 /* F2 */ => if let Some((id, r)) = state.highlighted() {
+                    state.action = Some((id, r, true));
+                    return (true, true);
                 },
                 _ => {}
             }
@@ -1579,6 +1767,10 @@ unsafe extern "system" fn favorite_menu_filter(code: i32, wp: WPARAM, lp: LPARAM
 }
 
 unsafe fn favorite_popup_move(h: HWND, id: u64, parent: u64, neighbor: Option<u64>, after: bool) {
+    if with(|w| w.shortcuts.iter().any(|s| s.id == parent && s.path.is_some())) == Some(true) {
+        favorite_merge(h, id, parent);
+        return;
+    }
     if update(|w| {
         let mut ancestor = parent;
         while ancestor != 0 {
@@ -1598,49 +1790,173 @@ unsafe fn favorite_popup_move(h: HWND, id: u64, parent: u64, neighbor: Option<u6
     }
 }
 
+/// Favourite `id` dropped onto folder `target`: a new group takes the folder's place and holds both, the folder
+/// first; its name is open for editing at once, like a group made from the menu.
+unsafe fn favorite_merge(h: HWND, id: u64, target: u64) {
+    let Some(Some(group)) = update(|w| {
+        let at = w.shortcuts.iter().position(|s| s.id == target)?;
+        let (parent, shelf) = (w.shortcuts[at].parent, w.shortcuts[at].shelf);
+        let group = w.shortcuts.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        let old = w.shortcuts.iter().position(|s| s.id == id)?;
+        let mut moved = w.shortcuts.remove(old);
+        moved.parent = group;
+        let at = w.shortcuts.iter().position(|s| s.id == target)?;
+        w.shortcuts[at].parent = group;
+        w.shortcuts.insert(at + 1, moved);
+        w.shortcuts.insert(at, Shortcut { id: group, parent, shelf, label: "新建收藏目录".into(), path: None, folder_icon: true });
+        Some(group)
+    }) else { return };
+    if save(h) {
+        refresh_bars();
+        if let Some(Some(row)) = with(|w| w.visible[1].iter().position(|v| *v == group)) { start_shortcut_rename(h, 1, row); }
+    } else { refresh_bars(); }
+}
+
+unsafe fn open_favorite_path(h: HWND, path: PathBuf, right: bool) {
+    if path.is_dir() {
+        if right { open_right(h, path, false); } else { load(h, path); }
+    } else if path.is_file() {
+        ShellExecuteW(h, ptr::null(), w(&path.to_string_lossy()).as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL);
+    } else { warn(h, "快捷项的目标已不存在"); }
+}
+
+/// Right-click (context menu) or F2 (rename at once) on a row inside a favourites popup.
+unsafe fn favorite_popup_item(h: HWND, id: u64, rect: RECT, rename: bool) {
+    let Some(entry) = with(|w| w.shortcuts.iter().find(|s| s.id == id).cloned()).flatten() else { return };
+    let action = if rename { RENAME } else {
+        let m = CreatePopupMenu();
+        if entry.path.is_some() {
+            crate::menu::item(m, OPEN_LEFT, "\u{E8A7}", "在左栏打开", false);
+            crate::menu::item(m, OPEN_RIGHT, "\u{E8A7}", "在右栏打开", false);
+        } else {
+            crate::menu::item(m, MANAGE_FAVORITE_GROUP, "\u{E713}", "管理此收藏组", false);
+        }
+        crate::menu::sep(m);
+        crate::menu::item(m, RENAME, "\u{E8AC}", "重命名 (F2)", false);
+        if entry.parent != 0 { crate::menu::item(m, MOVE_FAVORITE_UP, "\u{E74A}", "移到上一级", false); }
+        crate::menu::item(m, REMOVE, "\u{E74D}", "删除快捷项", false);
+        crate::menu::track(h, m).max(0) as usize
+    };
+    match action {
+        RENAME => start_popup_rename(h, &entry, rect),
+        OPEN_LEFT | OPEN_RIGHT => if let Some(path) = entry.path { open_favorite_path(h, path, action == OPEN_RIGHT); },
+        MANAGE_FAVORITE_GROUP => {
+            update(|w| w.group[1] = entry.id);
+            refresh_bars();
+        }
+        MOVE_FAVORITE_UP => move_favorite_up(h, &entry),
+        REMOVE => remove(h, entry),
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn menu_rename_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => {
+            let mut r = RECT::default();
+            GetClientRect(h, &mut r);
+            let edge = ui::sc(1).max(1);
+            ui::fill(wp as _, r, ui::pal().accent, 0);
+            ui::fill(wp as _, RECT { left: r.left + edge, top: r.top + edge, right: r.right - edge, bottom: r.bottom - edge }, ui::pal().bg, 0);
+            1
+        }
+        WM_CTLCOLOREDIT => {
+            SetTextColor(wp as _, ui::pal().text);
+            SetBkColor(wp as _, ui::pal().bg);
+            SetDCBrushColor(wp as _, ui::pal().bg);
+            GetStockObject(DC_BRUSH) as LRESULT
+        }
+        WM_COMMAND if (wp >> 16) as u32 == EN_KILLFOCUS => {
+            PostMessageW(h, MENU_RENAME_COMMIT, 0, 0);
+            0
+        }
+        MENU_RENAME_COMMIT => {
+            if with(|w| w.favorite_edit.as_ref().is_some_and(|(edit, _)| GetParent(*edit) == h)) == Some(true) {
+                end_favorite_rename(GetWindow(h, GW_OWNER), true);
+            }
+            0
+        }
+        _ => DefWindowProcW(h, msg, wp, lp),
+    }
+}
+
+/// Renames a favourite that lives inside a popup: a Win11-style edit box takes the row's place.
+unsafe fn start_popup_rename(owner: HWND, entry: &Shortcut, rect: RECT) {
+    end_favorite_rename(owner, false);
+    register_class(MENU_RENAME_CLASS, menu_rename_proc, IDC_IBEAM);
+    let height = (rect.bottom - rect.top).max(ui::sc(26));
+    let width = (rect.right - rect.left).max(ui::sc(220));
+    let host = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w(MENU_RENAME_CLASS).as_ptr(), ptr::null(), WS_POPUP,
+        rect.left, (rect.top + rect.bottom - height) / 2, width, height, owner, ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null());
+    if host.is_null() { return; }
+    let edit = child(host, "EDIT", &entry.label, ES_AUTOHSCROLL as u32, 0);
+    if edit.is_null() { DestroyWindow(host); return; }
+    let font = ui::font(12, 400, ui::ui_face());
+    put(edit, WM_SETFONT, font as usize, 0);
+    put(edit, EM_SETMARGINS, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, 0);
+    let line = ui::sc(18);
+    let inset = ui::sc(8);
+    SetWindowPos(edit, HWND_TOP, inset, (height - line) / 2, (width - inset * 2).max(1), line, SWP_NOACTIVATE);
+    update(|w| w.favorite_edit = Some((edit, RenameTarget::Shortcut(entry.id))));
+    ShowWindow(host, SW_SHOW);
+    SetForegroundWindow(host);
+    SetFocus(edit);
+    put(edit, EM_SETSEL, 0, -1);
+}
+
 unsafe fn favorite_group_menu(h: HWND, group: u64, point: POINT, right: bool) {
-    fn append(parent: HMENU, group: u64, all: &[Shortcut], commands: &mut Vec<Shortcut>, rows: &mut Vec<(HMENU, u32, u64, u64)>) {
+    fn append(parent: HMENU, group: u64, all: &[Shortcut], commands: &mut Vec<Shortcut>, rows: &mut Vec<(HMENU, u32, u64, u64)>, menus: &mut Vec<(HMENU, u64)>, nested: bool) {
+        menus.push((parent, group));
+        let mut count = 0;
         for (i, item) in all.iter().filter(|s| s.shelf == 1 && s.parent == group).enumerate() {
+            count += 1;
             rows.push((parent, i as u32, item.id, group));
             unsafe {
                 if item.path.is_some() {
                     commands.push(item.clone());
-                    AppendMenuW(parent, MF_STRING, commands.len(), w(&item.label).as_ptr());
+                    crate::menu::item(parent, commands.len(), if item.folder_icon { "\u{E8B7}" } else { "\u{E8A5}" }, &item.label, false);
                 } else {
-                    let menu = CreatePopupMenu();
-                    append(menu, item.id, all, commands, rows);
-                    AppendMenuW(parent, MF_POPUP, menu as usize, w(&item.label).as_ptr());
+                    let sub = CreatePopupMenu();
+                    append(sub, item.id, all, commands, rows, menus, true);
+                    crate::menu::submenu(parent, "\u{E8F1}", &item.label, sub);
                 }
             }
         }
+        // An empty group still opens, so favourites can be dragged into it.
+        if nested && count == 0 { unsafe { crate::menu::note(parent, "（空，拖到这里）"); } }
     }
     let items = with(|w| w.shortcuts.clone()).unwrap_or_default();
     let popup = CreatePopupMenu();
     let mut commands = Vec::new();
     let mut rows = Vec::new();
-    append(popup, group, &items, &mut commands, &mut rows);
-    if !commands.is_empty() { AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null()); }
+    let mut menus = Vec::new();
+    append(popup, group, &items, &mut commands, &mut rows, &mut menus, false);
+    if !rows.is_empty() { crate::menu::sep(popup); }
     let manage = commands.len() + 1;
-    AppendMenuW(popup, MF_STRING, manage, w("管理此收藏组").as_ptr());
-    FAVORITE_POPUP_DRAG.set(Some(FavoritePopupDrag { rows, open_menus: vec![popup], press: None, drop: None, dragging: false }));
+    crate::menu::item(popup, manage, "\u{E713}", "管理此收藏组", false);
+    let brush = crate::menu::theme(popup);
+    FAVORITE_POPUP_DRAG.set(Some(FavoritePopupDrag {
+        rows, menus, open_menus: vec![popup], press: None, drop: None, dragging: false, action: None, line: menu_line(None), target: menu_line(Some(70)),
+    }));
     let hook = SetWindowsHookExW(WH_MSGFILTER, Some(favorite_menu_filter), ptr::null_mut(),
         windows_sys::Win32::System::Threading::GetCurrentThreadId());
-    let picked = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, h, ptr::null()) as usize;
+    let picked = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NOANIMATION, point.x, point.y, 0, h, ptr::null()) as usize;
     if !hook.is_null() { UnhookWindowsHookEx(hook); }
-    let dropped = FAVORITE_POPUP_DRAG.take().and_then(|state| state.drop);
-    if let Some(bar) = with(|w| w.bars[1]) { favorite_marker(bar, None); }
+    crate::menu::release(brush);
+    let (dropped, action, markers) = FAVORITE_POPUP_DRAG.take().map_or((None, None, [ptr::null_mut(); 2]), |s| (s.drop, s.action, [s.line, s.target]));
+    for marker in markers { if !marker.is_null() { DestroyWindow(marker); } }
+    if let Some(bar) = with(|w| w.bars[1]) { favorite_marker(bar, None, 0); }
     DestroyMenu(popup);
+    crate::menu::clear();
     if let Some((id, parent, neighbor, after)) = dropped {
         favorite_popup_move(h, id, parent, neighbor, after);
+    } else if let Some((id, rect, rename)) = action {
+        favorite_popup_item(h, id, rect, rename);
     } else if picked == manage {
         update(|w| w.group[1] = group);
         refresh_bars();
     } else if let Some(path) = picked.checked_sub(1).and_then(|i| commands.get(i)).and_then(|s| s.path.clone()) {
-        if path.is_dir() {
-            if right { open_right(h, path, false); } else { load(h, path); }
-        } else if path.is_file() {
-            ShellExecuteW(h, ptr::null(), w(&path.to_string_lossy()).as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL);
-        } else { warn(h, "快捷项的目标已不存在"); }
+        open_favorite_path(h, path, right);
     }
 }
 
@@ -1694,45 +2010,45 @@ unsafe fn menu_at(h: HWND, shelf: usize, row: Option<usize>, pt: POINT) {
     let valid = row.and_then(|r| shortcut(shelf, r));
     let color_key = if shelf == 0 { row.and_then(rail_color_key) } else { None };
     let m = CreatePopupMenu();
-    let add = |id, s: &str| { AppendMenuW(m, MF_STRING, id, w(s).as_ptr()); };
-    add(GROUP, "新建收藏目录");
-    if with(|w| w.group[shelf] != 0) == Some(true) { add(UP, "返回上一级"); }
+    let add = |id, glyph: &'static str, s: &str| { crate::menu::item(m, id, glyph, s, false); };
+    add(GROUP, "\u{E8F4}", "新建收藏目录");
+    if with(|w| w.group[shelf] != 0) == Some(true) { add(UP, "\u{E74A}", "返回上一级"); }
     if valid.is_some() {
-        AppendMenuW(m, MF_SEPARATOR, 0, ptr::null());
-        add(OPEN_LEFT, "在左栏打开");
-        add(OPEN_RIGHT, "在右栏打开");
-        add(REMOVE, "删除快捷项");
+        crate::menu::sep(m);
+        add(OPEN_LEFT, "\u{E8A7}", "在左栏打开");
+        add(OPEN_RIGHT, "\u{E8A7}", "在右栏打开");
+        add(REMOVE, "\u{E74D}", "删除快捷项");
         if shelf == 1 && valid.as_ref().is_some_and(|s| s.path.is_none()) {
-            add(MANAGE_FAVORITE_GROUP, "管理此收藏组");
+            add(MANAGE_FAVORITE_GROUP, "\u{E713}", "管理此收藏组");
         }
         if shelf == 1 && valid.as_ref().is_some_and(|s| s.parent != 0) {
-            add(MOVE_FAVORITE_UP, "移到上一级");
+            add(MOVE_FAVORITE_UP, "\u{E74A}", "移到上一级");
         }
     }
     if row.is_some_and(|row| rename_target(shelf, row).is_some()) {
-        add(RENAME, "重命名");
+        add(RENAME, "\u{E8AC}", "重命名");
     }
     if shelf == 0 {
-        AppendMenuW(m, MF_SEPARATOR, 0, ptr::null());
+        crate::menu::sep(m);
         let (mode, icon) = with(|w| (w.rail_text, w.rail_icon)).unwrap_or((0, 16));
         for (id, size, title) in [(4160, 16, "图标 16 像素"), (4161, 32, "图标 32 像素")] {
-            AppendMenuW(m, MF_STRING | if icon == size { MF_CHECKED } else { 0 }, id, w(title).as_ptr());
+            crate::menu::item(m, id, "", title, icon == size);
         }
-        AppendMenuW(m, MF_SEPARATOR, 0, ptr::null());
+        crate::menu::sep(m);
         for (i, label) in ["文字在下", "文字在左", "文字在右"].into_iter().enumerate() {
-            AppendMenuW(m, MF_STRING | if mode == i { MF_CHECKED } else { 0 }, 4150 + i, w(label).as_ptr());
+            crate::menu::item(m, 4150 + i, "", label, mode == i);
         }
     }
     if let Some(key) = &color_key {
         let picked = with(|w| w.rail_colors.get(key).copied().unwrap_or(0)).unwrap_or(0);
-        AppendMenuW(m, MF_SEPARATOR, 0, ptr::null());
-        AppendMenuW(m, MF_STRING | MF_DISABLED, 0, w("当前按钮颜色").as_ptr());
+        crate::menu::sep(m);
+        crate::menu::note(m, "当前按钮颜色");
         for (i, (label, _)) in RAIL_COLORS.iter().enumerate() {
-            AppendMenuW(m, MF_STRING | if i == picked { MF_CHECKED } else { 0 }, 4170 + i, w(label).as_ptr());
+            crate::menu::item(m, 4170 + i, "", label, i == picked);
         }
     }
-    let action = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, ptr::null()) as usize;
-    DestroyMenu(m);
+    let _ = pt;
+    let action = crate::menu::track(h, m).max(0) as usize;
     match action {
         GROUP => add_items(h, shelf, &[PathBuf::new()], true, None),
         UP => {
@@ -1776,14 +2092,42 @@ unsafe fn right_action(h: HWND, action: usize) {
     }
 }
 
+thread_local! { static CAPTION_HOT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// The caption button under the pointer lights up (close turns red), as Windows' own do.
+unsafe extern "system" fn caption_mouse(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent};
+    match m {
+        WM_MOUSEMOVE if CAPTION_HOT.get() != h as usize => {
+            let old = CAPTION_HOT.replace(h as usize);
+            if old != 0 { InvalidateRect(old as HWND, ptr::null(), 0); }
+            let mut event = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+            TrackMouseEvent(&mut event);
+            InvalidateRect(h, ptr::null(), 0);
+        }
+        WM_MOUSELEAVE | WM_NCDESTROY if CAPTION_HOT.get() == h as usize => {
+            CAPTION_HOT.set(0);
+            InvalidateRect(h, ptr::null(), 0);
+        }
+        _ => {}
+    }
+    DefSubclassProc(h, m, wp, lp)
+}
+
 pub unsafe fn draw_caption_button(owner: HWND, lp: LPARAM) -> bool {
     let item = &*(lp as *const DRAWITEMSTRUCT);
     let i = (item.CtlID as usize).wrapping_sub(CAPTION_FIRST);
     if i >= 3 { return false; }
     let pal = ui::pal();
     let selected = item.itemState & ODS_SELECTED as u32 != 0;
-    let bg = if selected && i == 2 { winrust_common::style::rgb(185, 24, 36) }
-        else if selected { pal.active } else { pal.bg };
+    let hot = CAPTION_HOT.get() == item.hwndItem as usize;
+    let bg = match (i == 2, selected, hot) {
+        (true, true, _) => winrust_common::style::rgb(148, 32, 22),
+        (true, false, true) => winrust_common::style::rgb(196, 43, 28), // the system close red
+        (false, true, _) => mix(pal.bg, pal.text, 0.06),
+        (false, false, true) => mix(pal.bg, pal.text, 0.10),
+        _ => pal.bg,
+    };
     let glyph = match i {
         0 => "\u{E921}",
         1 if IsZoomed(owner) != 0 => "\u{E923}",
@@ -1794,7 +2138,7 @@ pub unsafe fn draw_caption_button(owner: HWND, lp: LPARAM) -> bool {
     let font = ui::font(10, 400, winrust_common::style::icon_face());
     let old = SelectObject(item.hDC, font as _);
     SetBkMode(item.hDC, TRANSPARENT as i32);
-    ui::text(item.hDC, glyph, item.rcItem, pal.text, DT_CENTER);
+    ui::text(item.hDC, glyph, item.rcItem, if i == 2 && (hot || selected) { winrust_common::style::rgb(255, 255, 255) } else { pal.text }, DT_CENTER);
     SelectObject(item.hDC, old);
     DeleteObject(font as _);
     true
@@ -1929,6 +2273,14 @@ unsafe fn reorder_at(h: HWND, shelf: usize, row: usize, pt: POINT) {
         if let Some(path) = entry.path { add_items(h, dest, &[path], false, None); }
         return;
     }
+    if shelf == 1 {
+        let mut local = pt;
+        ScreenToClient(target, &mut local);
+        if let Some((_, group)) = favorite_into(local.x, local.y, entry.id) {
+            favorite_popup_move(h, entry.id, group, None, true);
+            return;
+        }
+    }
     if shelf == 1 && entry.parent != 0 {
         let mut local = pt;
         ScreenToClient(target, &mut local);
@@ -2014,7 +2366,9 @@ pub unsafe fn key(h: HWND, control: HWND, key: usize, repeated: bool) -> bool {
         return true;
     }
     if with(|w| w.favorite_edit.as_ref().is_some_and(|(edit, _)| *edit == control)).unwrap_or(false) && matches!(key, 13 | 27) {
-        end_favorite_rename(h, key == 13);
+        // A rename inside a favourites popup is hosted by its own small window: commit on behalf of its owner.
+        let owner = if class_is(h, MENU_RENAME_CLASS) { GetWindow(h, GW_OWNER) } else { h };
+        end_favorite_rename(owner, key == 13);
         return true;
     }
     if let Some(pane) = filter_pane(control) {

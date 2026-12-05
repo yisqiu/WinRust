@@ -86,6 +86,27 @@ fn parse_place(s: &str) -> Option<(bool, RECT)> {
     let [left, top, right, bottom] = n[..] else { return None };
     (right - left >= 200 && bottom - top >= 150).then_some((max, RECT { left, top, right, bottom })) // junk or a collapsed window: default size
 }
+/// Where a browser window opens: the middle of the work area of the monitor under the pointer, at the size it
+/// had when it last closed (else its current size). Returns (x, y, width, height) and whether it was maximized.
+unsafe fn centered_place(h: HWND) -> (i32, i32, i32, i32, bool) {
+    unsafe {
+        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
+        let mut now: RECT = std::mem::zeroed();
+        GetWindowRect(h, &mut now);
+        let saved = saved_place();
+        let max = saved.is_some_and(|(max, _)| max);
+        let (mut cx, mut cy) = saved.map_or((now.right - now.left, now.bottom - now.top), |(_, r)| (r.right - r.left, r.bottom - r.top));
+        let mut pt: POINT = std::mem::zeroed();
+        GetCursorPos(&mut pt);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mut mi) == 0 { return (now.left, now.top, cx, cy, max); }
+        let a = mi.rcWork;
+        cx = cx.min(a.right - a.left);
+        cy = cy.min(a.bottom - a.top);
+        (a.left + (a.right - a.left - cx) / 2, a.top + (a.bottom - a.top - cy) / 2, cx, cy, max)
+    }
+}
 fn save_place(h: HWND) {
     let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
     wp.length = size_of::<WINDOWPLACEMENT>() as u32;
@@ -629,7 +650,7 @@ fn zip_menu(h: HWND, paths: &[PathBuf]) {
         for (i, lbl) in items { AppendMenuW(m, MF_STRING, i, w(lbl).as_ptr()); }
         let mut pt: POINT = std::mem::zeroed();
         GetCursorPos(&mut pt);
-        let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, ptr::null());
+        let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NOANIMATION, pt.x, pt.y, 0, h, ptr::null());
         DestroyMenu(m);
         id
     };
@@ -2596,7 +2617,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         });
                     }
                     let cleared = started.elapsed();
-                    SetWindowPos(h, ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_DEFERERASE | SWP_SHOWWINDOW);
+                    // Every window opens in the middle of the screen (the monitor under the pointer).
+                    let (x, y, cx, cy, max) = centered_place(h);
+                    if IsZoomed(h) != 0 { ShowWindow(h, SW_RESTORE); }
+                    SetWindowPos(h, ptr::null_mut(), x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE | SWP_DEFERERASE | SWP_SHOWWINDOW);
+                    if max { ShowWindow(h, SW_SHOWMAXIMIZED); }
                     let visible = started.elapsed();
                     let first_frame = paint_first_frame(h);
                     let total = started.elapsed();
@@ -3107,17 +3132,10 @@ fn main() {
         } else {
             if resident { return resident_pool::run(inst); }
             let win = create_browser_window();
-            match saved_place() {
-                // the same API that saved it: rcNormalPosition is in work-area coordinates, which CreateWindow does not use
-                Some((max, r)) => {
-                    let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
-                    wp.length = size_of::<WINDOWPLACEMENT>() as u32;
-                    wp.showCmd = if max { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL } as u32;
-                    wp.rcNormalPosition = r;
-                    SetWindowPlacement(win, &wp);
-                }
-                None => { ShowWindow(win, SW_SHOWNORMAL); }
-            }
+            // the saved size, in the middle of the screen
+            let (x, y, cx, cy, max) = centered_place(win);
+            SetWindowPos(win, ptr::null_mut(), x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
+            ShowWindow(win, if max { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
         }
         browser_message_loop();
     }

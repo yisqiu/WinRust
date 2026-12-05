@@ -34,26 +34,14 @@ enum Act {
     CalToday,
     Note(u32), // dismiss this notification
     NoteClear,
+    StartControl(u8),
     App(usize), // index into the filtered list
     Power(u8),  // 0 lock, 1 sleep, 2 restart, 3 shut down
     Media(u8),  // quick settings' player: 0 previous, 1 play / pause, 2 next
     Keyboard,   // the on-screen keyboard button in the Start search field
-    Store,      // the mod store banner, always at the top of Start
 }
 
 /// Start's banner: the mod store lives in the search card (rs-launcher), opened on its "mods" page (hotkey id 3).
-unsafe fn open_store() -> bool {
-    let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
-    if h.is_null() {
-        return false;
-    }
-    let mut pid = 0;
-    GetWindowThreadProcessId(h, &mut pid);
-    AllowSetForegroundWindow(pid); // the card must take the keyboard
-    PostMessageW(h, WM_HOTKEY, 3, 0);
-    true
-}
-
 /// The touch keyboard (TabTip), else the classic on-screen keyboard. Windows opens it by itself only for the Explorer shell.
 pub fn touch_keyboard() {
     let tip = std::env::var_os("CommonProgramFiles").map(|p| std::path::PathBuf::from(p).join(r"microsoft shared\ink\TabTip.exe"));
@@ -109,7 +97,7 @@ static APPS: Mutex<Vec<(String, Vec<u16>)>> = Mutex::new(Vec::new()); // Start m
 pub static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // `--preview`: stays open without focus
 static BRIGHT: AtomicI32 = AtomicI32::new(-1); // -1 = no controllable display (desktop PC)
 const ROWS: usize = 10;
-const LIST_Y: i32 = 128; // the app list starts under the store banner
+const LIST_Y: i32 = 66; // the app list starts below the search field
 
 thread_local! {
     static FLY: Cell<Option<Kind>> = const { Cell::new(None) };
@@ -123,6 +111,9 @@ thread_local! {
     static CONNECTING: RefCell<Option<(String, u64)>> = const { RefCell::new(None) }; // the network being joined and since when: its row animates
     static CTX: RefCell<Option<(String, i32, i32, u64)>> = const { RefCell::new(None) }; // Wi-Fi right-click menu: network (by name: the list reorders), x, y (px), opened at
     static QUERY: RefCell<String> = const { RefCell::new(String::new()) };
+    static START_ROWS: Cell<usize> = const { Cell::new(0) };
+    static ALL_APPS: Cell<bool> = const { Cell::new(false) };
+    static PIN_PAGE: Cell<usize> = const { Cell::new(0) };
     static SCROLL: Cell<usize> = const { Cell::new(0) };
     static SELALL: Cell<bool> = const { Cell::new(false) }; // Ctrl+A in the search: the next key replaces the query
     static ICONS: RefCell<HashMap<Vec<u16>, HICON>> = RefCell::new(HashMap::new()); // by path: the app list is reloaded and reordered
@@ -400,31 +391,59 @@ fn find_loose_exes(hw: HWND) {
     });
 }
 
+const PIN_COLS: usize = 6;
+const PIN_Y: i32 = 106;
+const PIN_H: i32 = 63;
+const START_H: i32 = 640;
+
+fn start_home() -> bool { !ALL_APPS.get() && QUERY.with_borrow(|q| q.is_empty()) }
+fn pin_count() -> usize { PINNED.lock().unwrap().len() }
+
+fn start_rows() -> usize {
+    if START_ROWS.get() == 0 {
+        START_ROWS.set(if std::fs::read_to_string(appdata_file("topbar-start-rows.txt")).is_ok_and(|s| s.trim() == "4") { 4 } else { 3 });
+    }
+    START_ROWS.get()
+}
+
+fn pin_capacity() -> usize { start_rows() * PIN_COLS }
+fn pin_page() -> (usize, usize) {
+    let pages = pin_count().div_ceil(pin_capacity()).max(1);
+    (PIN_PAGE.get().min(pages - 1), pages)
+}
+fn rank_y() -> i32 { PIN_Y + start_rows() as i32 * PIN_H + 34 }
+fn rank_rows() -> usize { ((START_H - 58 - rank_y()) / 40) as usize }
+
+fn most_used<'a>(names: impl Iterator<Item = &'a str>, count: impl Fn(&str) -> u32) -> Vec<usize> {
+    let mut seen = std::collections::HashSet::new();
+    let mut ranked: Vec<_> = names.enumerate().filter_map(|(i, name)| {
+        let name = name.to_lowercase();
+        let launches = count(&name);
+        (launches > 0 && seen.insert(name.clone())).then_some((std::cmp::Reverse(launches), name, i))
+    }).collect();
+    ranked.sort_unstable();
+    ranked.into_iter().map(|(_, _, i)| i).collect()
+}
+
 fn filtered() -> Vec<usize> {
     let q = QUERY.with_borrow(|q| q.to_lowercase());
     let mut apps = APPS.lock().unwrap();
     if q.is_empty() {
-        let pinned = PINNED.lock().unwrap();
-        // nothing pinned yet: every app, A to Z, like Windows' "All apps" (an empty Start read as "no apps found", #72)
-        if pinned.is_empty() {
-            return (0..apps.len()).collect();
+        if ALL_APPS.get() {
+            let mut items: Vec<_> = (0..apps.len()).collect();
+            items.sort_by_cached_key(|&i| apps[i].0.to_lowercase());
+            return items;
         }
-        // nothing typed: what the user pinned (an app that is not a Start menu shortcut joins the list on demand), then the
-        // rest, so one pinned app does not hide all the others (#273)
-        let mut v: Vec<usize> = pinned
-            .iter()
-            .map(|p| {
-                let w = wide(p);
-                apps.iter().position(|a| a.1 == w).unwrap_or_else(|| {
-                    let stem = std::path::Path::new(p).file_stem().unwrap_or_default().to_string_lossy().to_string();
-                    let name: String = stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect();
-                    apps.push((name, w));
-                    apps.len() - 1
-                })
+        let pins = PINNED.lock().unwrap();
+        let mut items: Vec<_> = pins.iter().map(|path| {
+            apps.iter().position(|a| wstr(&a.1).eq_ignore_ascii_case(path)).unwrap_or_else(|| {
+                let name = std::path::Path::new(path).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                apps.push((name, wide(path)));
+                apps.len() - 1
             })
-            .collect();
-        v.extend((0..apps.len()).filter(|i| !v.contains(i)).collect::<Vec<_>>());
-        return v;
+        }).collect();
+        items.extend(most_used(apps.iter().map(|app| app.0.as_str()), uses));
+        return items;
     }
     // typed in the wrong layout: those matches come after the direct ones
     let fq = flip_layout(&q);
@@ -669,7 +688,7 @@ fn size(k: Kind) -> (i32, i32) {
         Kind::Quick => (360, 252 + 84 + MEDIA_H + 44 * sliders()),
         Kind::Cal => (330, CAL_H + NOTES_H),
         Kind::Wifi => (360, wifi_rows().2),
-        Kind::Start => (560, 640),
+        Kind::Start => (560, START_H),
         Kind::Menu => (MW, menu_rows().1),
     }
 }
@@ -918,9 +937,38 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
         }
         Kind::Start => {
             let f = filtered();
-            let s = SCROLL.get();
-            let mut v: Vec<_> = (0..ROWS).filter(|i| s + i < f.len()).map(|i| (r(12, LIST_Y + 40 * i as i32, w - 12, LIST_Y + 40 * (i as i32 + 1)), Act::App(s + i))).collect();
-            v.push((r(20, 66, w - 20, 118), Act::Store));
+            let home = start_home();
+            let mut v = Vec::new();
+            if home {
+                let pins = pin_count();
+                let (page, pages) = pin_page();
+                let first = page * pin_capacity();
+                for i in first..(first + pin_capacity()).min(pins) {
+                    let pos = i - first;
+                    let y = PIN_Y + (pos / PIN_COLS) as i32 * PIN_H;
+                    let col = (pos % PIN_COLS) as i32;
+                    let x = 20 + col * (w - 40) / PIN_COLS as i32;
+                    let right = 20 + (col + 1) * (w - 40) / PIN_COLS as i32;
+                    v.push((r(x, y, right - 4, y + PIN_H - 4), Act::App(i)));
+                }
+                let rows = rank_rows();
+                let offset = pins + SCROLL.get().min(f.len().saturating_sub(pins + rows));
+                for i in 0..rows.min(f.len().saturating_sub(offset)) {
+                    let y = rank_y() + 40 * i as i32;
+                    v.push((r(12, y, w - 12, y + 40), Act::App(offset + i)));
+                }
+                v.push((r(w - 194, 68, w - 114, 98), Act::StartControl(0)));
+                if pages > 1 {
+                    v.push((r(w - 284, 68, w - 201, 98), Act::StartControl(2)));
+                }
+            } else {
+                let top = if QUERY.with_borrow(|q| q.is_empty()) { PIN_Y } else { LIST_Y };
+                let offset = SCROLL.get().min(f.len().saturating_sub(ROWS));
+                v.extend((0..ROWS).filter(|i| offset + i < f.len()).map(|i| (r(12, top + 40 * i as i32, w - 12, top + 40 * (i as i32 + 1)), Act::App(offset + i))));
+            }
+            if QUERY.with_borrow(|q| q.is_empty()) {
+                v.push((r(w - 108, 68, w - 20, 98), Act::StartControl(1)));
+            }
             v.extend((0..4u8).map(|i| (r(w - 16 - 4 * 44 + 44 * i as i32, h - 52, w - 16 - 4 * 44 + 44 * (i as i32 + 1) - 4, h - 12), Act::Power(i))));
             v.push((r(w - 58, 24, w - 26, 52), Act::Keyboard)); // inside the search field, at its right end
             v
@@ -1168,6 +1216,8 @@ pub fn toggle(k: Kind) {
         CTX.set(None);
         QUERY.set(String::new());
         SELALL.set(false);
+        ALL_APPS.set(false);
+        PIN_PAGE.set(0);
         SCROLL.set(0);
         SEL.set(0);
         PASS.set(None);
@@ -1253,7 +1303,7 @@ unsafe fn wifi_radio_wlan(on: bool) {
 /// Starts the i-th app of the filtered Start list and counts the launch (search ranks by it). false = no such row.
 unsafe fn launch(i: usize) -> bool {
     let Some(app) = filtered().get(i).and_then(|&ai| APPS.lock().unwrap().get(ai).cloned()) else { return false };
-    if wstr(&app.1).starts_with("shell:") {
+    if !wstr(&app.1).to_lowercase().ends_with(".lnk") {
         bump_name(&app.0); // open() counts only .lnk files
     }
     open(&app.1);
@@ -1278,6 +1328,13 @@ unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
             AppendMenuW(m, MF_STRING, id, wide(label).as_ptr());
         }
     }
+    if let Some(pos) = {
+        let pins = PINNED.lock().unwrap();
+        pins.iter().position(|p| p.eq_ignore_ascii_case(&path))
+    } {
+        AppendMenuW(m, if pos > 0 { MF_STRING } else { MF_GRAYED }, 5, wide(t!("Раньше", "Move earlier", ja: "前へ移動", pt: "Mover para trás", zh: "向前移动")).as_ptr());
+        AppendMenuW(m, if pos + 1 < pin_count() { MF_STRING } else { MF_GRAYED }, 6, wide(t!("Позже", "Move later", ja: "後へ移動", pt: "Mover para frente", zh: "向后移动")).as_ptr());
+    }
     let mut pt = POINT { x, y };
     ClientToScreen(hw, &mut pt);
     let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hw, null());
@@ -1293,7 +1350,20 @@ unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
         }
         4 => {
             start_toggle(&path);
-            return; // stay open, the list just changed
+            SEL.set(0);
+            SCROLL.set(0);
+            return;
+        }
+        5 | 6 => {
+            let mut pins = PINNED.lock().unwrap();
+            if let Some(pos) = pins.iter().position(|p| p.eq_ignore_ascii_case(&path)) {
+                let other = if cmd == 5 { pos.saturating_sub(1) } else { (pos + 1).min(pins.len() - 1) };
+                pins.swap(pos, other);
+                let _ = std::fs::write(pin_file(), pins.join("\n"));
+                PIN_PAGE.set(other / pin_capacity());
+                SEL.set(other);
+            }
+            return;
         }
         _ => return,
     }
@@ -1382,13 +1452,6 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             close();
         }
         Act::Keyboard => touch_keyboard(), // the panel stays open: the keys go to its search field
-        Act::Store => {
-            if open_store() {
-                close();
-            } else {
-                note(t!("Магазин модов работает вместе с поиском rust-search: установите его в WinRust", "The mod store comes with rust-search: install it from WinRust", ja: "MOD ストアは rust-search と一緒に動作します: WinRust でインストールしてください", pt: "A loja de mods vem com o rust-search: instale-o pela WinRust", zh: "模组商店需要 rust-search：请在 WinRust 中安装"));
-            }
-        }
         Act::CalPrev | Act::CalNext => {
             let (mut y, mut m) = CAL.get();
             m += if a == Act::CalNext { 1 } else { -1 };
@@ -1439,6 +1502,24 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 }
                 _ => {}
             }
+        }
+        Act::StartControl(id) => {
+            match id {
+                0 => {
+                    let rows = if start_rows() == 3 { 4 } else { 3 };
+                    if std::fs::write(appdata_file("topbar-start-rows.txt"), rows.to_string()).is_ok() {
+                        START_ROWS.set(rows);
+                        PIN_PAGE.set(0);
+                    }
+                }
+                1 => ALL_APPS.set(!ALL_APPS.get()),
+                _ => {
+                    let (page, pages) = pin_page();
+                    PIN_PAGE.set((page + 1) % pages);
+                }
+            }
+            SCROLL.set(0);
+            SEL.set(if start_home() { pin_page().0 * pin_capacity() } else { 0 });
         }
         Act::App(i) => {
             if launch(i) {
@@ -1991,33 +2072,35 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 text(dc, "\u{E765}", kr, if hot(ka) { pal().text } else { pal().dim }, DT_CENTER); // keyboard
                 SelectObject(dc, f_txt);
             }
-            if let Some((sr, sa)) = rects(k).into_iter().find(|(_, a)| *a == Act::Store) {
-                let tint = mix(card, pal().accent, 0.16);
-                g(sa, sr, tint, mix(tint, pal().accent, 0.12), sc(12));
-                fill(dc, RECT { left: sr.left, top: sr.top + sc(12), right: sr.left + sc(3), bottom: sr.bottom - sc(12) }, pal().accent, sc(3));
-                SelectObject(dc, f_glyph);
-                text(dc, "\u{E719}", RECT { left: sr.left + sc(14), right: sr.left + sc(46), ..sr }, pal().accent, DT_CENTER); // shopping bag
-                SelectObject(dc, f_txt);
-                text(dc, t!("Магазин модов", "Mod store", ja: "MOD ストア", pt: "Loja de mods", zh: "模组商店"), RECT { left: sr.left + sc(56), top: sr.top + sc(6), right: sr.right - sc(40), bottom: sr.top + sc(28) }, pal().text, DT_LEFT);
-                SelectObject(dc, f_small);
-                text(dc, t!("Фишки от сообщества, проверенные модератором", "Features from the community, checked by a moderator", ja: "コミュニティ製の機能、モデレーター確認済み", pt: "Recursos da comunidade, verificados por um moderador", zh: "社区制作的功能，经审核员审核"), RECT { left: sr.left + sc(56), top: sr.top + sc(27), right: sr.right - sc(40), bottom: sr.bottom - sc(6) }, pal().dim, DT_LEFT);
-                SelectObject(dc, f_txt);
-                text(dc, "›", RECT { left: sr.right - sc(36), right: sr.right - sc(12), ..sr }, pal().dim, DT_CENTER);
-            }
             let f = filtered();
-            if f.is_empty() {
-                if q.is_empty() {
-                    text(dc, t!("Здесь пока пусто", "Nothing here yet", ja: "まだ何もありません", pt: "Nada aqui ainda", zh: "这里还什么都没有"), r(24, LIST_Y, w - 24, LIST_Y + 30), pal().text, DT_LEFT);
-                    text(dc, t!("Перетащите приложение или файл на кнопку «Пуск», чтобы добавить", "Drag an app or file onto the Start button to add it", ja: "スタート ボタンにアプリやファイルをドラッグして追加します", pt: "Arraste um app ou arquivo para o botão Iniciar para adicionar", zh: "把应用或文件拖到“开始”按钮即可添加"), r(24, LIST_Y + 30, w - 24, LIST_Y + 58), pal().dim, DT_LEFT);
-                    text(dc, t!("Или найдите приложение и добавьте его из меню по правой кнопке", "Or search an app and right-click it → Add to Start", ja: "またはアプリを検索し、右クリックして「スタートに追加」を選びます", pt: "Ou pesquise um app e use o menu do botão direito → Adicionar ao Iniciar", zh: "或者搜索应用，右键点击 → 添加到开始菜单"), r(24, LIST_Y + 58, w - 24, LIST_Y + 86), pal().dim, DT_LEFT);
-                } else {
-                    text(dc, t!("Приложения не найдены", "No apps found", ja: "アプリが見つかりません", pt: "Nenhum app encontrado", zh: "未找到应用"), r(24, LIST_Y, w - 24, LIST_Y + 40), pal().dim, DT_LEFT);
+            let home = start_home();
+            let pinned = if home { pin_count() } else { 0 };
+            if home {
+                text(dc, t!("Закреплённые", "Pinned", ja: "ピン留め済み", pt: "Fixados", zh: "已固定"), r(24, 68, 255, 98), pal().text, DT_LEFT);
+                text(dc, t!("Часто используемые", "Most used", ja: "よく使うアプリ", pt: "Mais usados", zh: "常用应用排行"), r(24, rank_y() - 33, w - 20, rank_y()), pal().text, DT_LEFT);
+                if pinned == 0 {
+                    text(dc, t!("Добавьте приложения", "Add apps from All apps", ja: "すべてのアプリから追加", pt: "Adicione da lista de apps", zh: "在所有应用中右键固定，或拖入快捷方式"), r(24, PIN_Y, w - 24, PIN_Y + 38), pal().dim, DT_LEFT);
                 }
+                if f.len() == pinned {
+                    text(dc, t!("Ещё нет запусков", "No recorded launches yet", ja: "まだ起動履歴がありません", pt: "Sem lançamentos registrados", zh: "暂无启动记录"), r(24, rank_y(), w - 24, rank_y() + 40), pal().dim, DT_LEFT);
+                }
+            } else if f.is_empty() {
+                text(dc, t!("Приложения не найдены", "No apps found", ja: "アプリが見つかりません", pt: "Nenhum app encontrado", zh: "未找到应用"), r(24, PIN_Y, w - 24, PIN_Y + 40), pal().dim, DT_LEFT);
             }
             let rs = rects(k);
             let apps = APPS.lock().unwrap();
             for (rc, a) in &rs {
                 match *a {
+                    Act::StartControl(id) => {
+                        let label = match id {
+                            0 => format!("{} {}", start_rows(), t!("ряда", "rows", ja: "行", pt: "linhas", zh: "行")),
+                            1 if home => t!("Все", "All apps", ja: "すべて", pt: "Todos", zh: "所有应用").to_string(),
+                            1 => t!("Назад", "Back", ja: "戻る", pt: "Voltar", zh: "返回").to_string(),
+                            _ => { let (page, pages) = pin_page(); format!("{} / {}  ›", page + 1, pages) }
+                        };
+                        g(*a, *rc, card, pal().hover, sc(8));
+                        text(dc, &label, *rc, pal().text, DT_CENTER);
+                    }
                     Act::App(i) => {
                         // the list is reloaded on a background thread: an index from a moment ago may be gone
                         let Some(app) = f.get(i).and_then(|&ai| apps.get(ai)) else { continue };
@@ -2041,13 +2124,27 @@ unsafe fn paint(hw: HWND, k: Kind) {
                                 lnk_icon(&app.1, &t)
                             })
                         });
+                        if home && i < pinned {
+                            let size = icon_px().min(sc(28));
+                            if !ic.is_null() {
+                                DrawIconEx(dc, (rc.left + rc.right - size) / 2, rc.top + sc(5), ic, size, size, 0, null_mut(), DI_NORMAL);
+                            }
+                            SelectObject(dc, f_small);
+                            text(dc, &app.0, RECT { left: rc.left + sc(3), top: rc.top + sc(33), right: rc.right - sc(3), bottom: rc.bottom }, pal().text, DT_CENTER);
+                            SelectObject(dc, f_txt);
+                            continue;
+                        }
                         if !ic.is_null() {
-                            DrawIconEx(dc, rc.left + sc(13), (rc.top + rc.bottom - icon_px()) / 2, ic, icon_px(), icon_px(), 0, null_mut(), DI_NORMAL); // at its loaded size: no stretching
+                            DrawIconEx(dc, rc.left + sc(if home { 43 } else { 13 }), (rc.top + rc.bottom - icon_px()) / 2, ic, icon_px(), icon_px(), 0, null_mut(), DI_NORMAL); // at its loaded size: no stretching
                         }
                         let store = wstr(&app.1).starts_with("shell:");
-                        text(dc, &app.0, RECT { left: rc.left + sc(52), top: rc.top, right: rc.right - sc(110), bottom: rc.bottom }, pal().text, DT_LEFT);
+                        if home {
+                            text(dc, &(i - pinned + 1).to_string(), RECT { right: rc.left + sc(40), ..*rc }, pal().dim, DT_CENTER);
+                        }
+                        text(dc, &app.0, RECT { left: rc.left + sc(if home { 82 } else { 52 }), top: rc.top, right: rc.right - sc(110), bottom: rc.bottom }, pal().text, DT_LEFT);
                         SelectObject(dc, f_small);
-                        let kind = if sel && !q.is_empty() { "Enter ↵" } else if store { t!("Приложение", "App", ja: "アプリ", pt: "App", zh: "应用") } else { "" };
+                        let launches = if home { uses(&app.0.to_lowercase()).to_string() } else { String::new() };
+                        let kind = if home { &launches } else if sel && !q.is_empty() { "Enter ↵" } else if store { t!("Приложение", "App", ja: "アプリ", pt: "App", zh: "应用") } else { "" };
                         text(dc, kind, RECT { left: rc.right - sc(110), top: rc.top, right: rc.right - sc(14), bottom: rc.bottom }, pal().dim, DT_RIGHT);
                         SelectObject(dc, f_txt);
                     }
@@ -2224,7 +2321,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let up = (wp >> 16) as i16 > 0;
             match k {
                 Kind::Quick => add_volume(if up { 2 } else { -2 }),
-                Kind::Start => SCROLL.set(if up { SCROLL.get().saturating_sub(2) } else { (SCROLL.get() + 2).min(filtered().len().saturating_sub(ROWS)) }),
+                Kind::Start => {
+                    let limit = if start_home() { pin_count() + rank_rows() } else { ROWS };
+                    SCROLL.set(if up { SCROLL.get().saturating_sub(2) } else { (SCROLL.get() + 2).min(filtered().len().saturating_sub(limit)) });
+                }
                 _ => {}
             }
             InvalidateRect(hw, null(), 0);
@@ -2235,7 +2335,17 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             if n > 0 {
                 let s = if wp == VK_DOWN as usize { (SEL.get() + 1).min(n - 1) } else { SEL.get().saturating_sub(1) };
                 SEL.set(s);
-                SCROLL.set(SCROLL.get().min(s).max((s + 1).saturating_sub(ROWS)));
+                if start_home() {
+                    let pins = pin_count();
+                    if s < pins {
+                        PIN_PAGE.set(s / pin_capacity());
+                    } else {
+                        let rank = s - pins;
+                        SCROLL.set(SCROLL.get().min(rank).max((rank + 1).saturating_sub(rank_rows())));
+                    }
+                } else {
+                    SCROLL.set(SCROLL.get().min(s).max((s + 1).saturating_sub(ROWS)));
+                }
                 InvalidateRect(hw, null(), 0);
             }
         }
@@ -2364,6 +2474,23 @@ mod tests {
             toggle(Kind::Start);
             assert!(is_open(Kind::Start) && IsWindow(FH.get()) != 0, "the press opens a real panel");
             close_now();
+        }
+    }
+
+    #[test]
+    fn most_used_orders_by_launches_and_ignores_unused_and_duplicate_names() {
+        let names = ["Terminal", "Editor", "Chrome", "Unused", "editor"];
+        let launches = |name: &str| match name { "editor" => 14, "terminal" | "chrome" => 3, _ => 0 };
+        assert_eq!(super::most_used(names.into_iter(), launches), [1, 2, 0]);
+    }
+
+    #[test]
+    fn start_dashboard_reserves_three_or_four_rows_without_touching_power_buttons() {
+        for (rows, visible_ranks) in [(3, 6), (4, 4)] {
+            super::START_ROWS.set(rows);
+            assert_eq!(super::pin_capacity(), rows * 6);
+            assert_eq!(super::rank_rows(), visible_ranks);
+            assert!(super::rank_y() + super::rank_rows() as i32 * 40 < super::START_H - 52);
         }
     }
 
