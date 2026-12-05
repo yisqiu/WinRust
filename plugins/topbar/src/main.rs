@@ -1945,11 +1945,10 @@ fn layout(w: i32) -> Layout {
     let total_n = btns_len + lead; // + the search and Task View slots
     let bw = (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), sc(44 + [-6, 0, 8][i18n::style::bar_size() as usize % 3]));
     let group_n = total_n - i32::from(sl);
-    // centered on search + (Start if not pinned left) + pins only: opening an unpinned window adds a button on the right instead of shifting left
-    let fixed = (PINS.with_borrow(|p| p.len()) as i32 + lead + if sl { 0 } else { 1 }).min(group_n);
-    // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
-    let right_limit = w - margin - (group_n * (bw + gap) - gap);
-    let centered = (w - (fixed * (bw + gap) - gap)) / 2;
+    // Center the complete visible group, including running apps, while leaving the tray clear.
+    let group_width = (group_n * (bw + gap) - gap).max(0);
+    let right_limit = w - margin - group_width;
+    let centered = (w - group_width) / 2;
     let (start_left_x, gear_x) = if sl {
         let sx = sc(GEAR_X.0);
         (sx, sx + bw + gap)
