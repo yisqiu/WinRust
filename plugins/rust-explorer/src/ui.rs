@@ -787,18 +787,18 @@ unsafe fn hits_row_whitespace(list: HWND, pane: usize, lp: LPARAM) -> bool {
         ..std::mem::zeroed()
     };
     let row = put(list, LVM_SUBITEMHITTEST, 0, &mut hit as *mut _ as isize);
-    let Ok(row) = usize::try_from(row) else { return false };
+    let Ok(row) = usize::try_from(row) else { return true };
     let name = in_pane(pane, || ST.with(|p| {
         let p = p.try_borrow().ok()?;
         p.rows.get(row).map(|r| (!r.hdr).then(|| r.name.clone()))
     }));
-    let Some(name) = name else { return false };
+    let Some(name) = name else { return true };
     let Some(name) = name else { return true };
     let mut bounds = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
-    if put(list, LVM_GETITEMRECT, row, &mut bounds as *mut _ as isize) == 0 { return false; }
+    if put(list, LVM_GETITEMRECT, row, &mut bounds as *mut _ as isize) == 0 { return true; }
     let head = put(list, LVM_GETHEADER, 0, 0) as HWND;
     let mut column: RECT = std::mem::zeroed();
-    if put(head, HDM_GETITEMRECT, 0, &mut column as *mut _ as isize) == 0 { return false; }
+    if put(head, HDM_GETITEMRECT, 0, &mut column as *mut _ as isize) == 0 { return true; }
     let left = bounds.left + column.left;
     let right = bounds.left + column.right;
     let icon_left = left + sc(16);
@@ -807,18 +807,24 @@ unsafe fn hits_row_whitespace(list: HWND, pane: usize, lp: LPARAM) -> bool {
     let (mut iw, mut ih) = (0, 0);
     ImageList_GetIconSize(images as _, &mut iw, &mut ih);
     let icon_end = icon_left + iw;
-    if hit.pt.x < icon_end { return false; }
+    if hit.pt.x < icon_end {
+        let top = (bounds.top + bounds.bottom - ih) / 2;
+        return !(top..top + ih).contains(&hit.pt.y);
+    }
     let text_x = icon_end + sc(12);
     // A painted selection has padding around the icon and the name, but the gap is background.
     if hit.pt.x < text_x { return true; }
     if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
     let dc = GetDC(list);
-    if dc.is_null() { return false; }
+    if dc.is_null() { return true; }
     let old = SelectObject(dc, FONTS.get().0 as HFONT);
     let end = name_hit_end(dc, list_filename(&name), text_x, right);
+    let mut metrics: TEXTMETRICW = std::mem::zeroed();
+    let text_height = if GetTextMetricsW(dc, &mut metrics) != 0 { metrics.tmHeight } else { bounds.bottom - bounds.top };
     SelectObject(dc, old);
     ReleaseDC(list, dc);
-    hit.pt.x >= end
+    let text_top = (bounds.top + bounds.bottom - text_height) / 2;
+    hit.pt.x >= end || !(text_top..text_top + text_height).contains(&hit.pt.y)
 }
 
 /// Column header, drawn by hand: bar colour, white / dim title, a sort arrow on the sorted column. The header reports its
@@ -826,13 +832,25 @@ unsafe fn hits_row_whitespace(list: HWND, pane: usize, lp: LPARAM) -> bool {
 unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     #[cfg(debug_assertions)]
     if m == WM_MOUSELEAVE && wp == 0 && std::env::var_os("WINRUST_NAME_QA_DIRECT").is_some() { return 0; }
-    if matches!(m, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && !desk()
-        && put(h, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize
+    if matches!(m, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP)
+        && !desk() && put(h, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize
         && let Some(pane) = pane_for_list(h)
         && hits_row_whitespace(h, pane, lp)
     {
-        SetFocus(h);
-        if m == WM_LBUTTONDBLCLK { PostMessageW(GetParent(h), WM_NAV, 4 | (pane << 16), 0); }
+        let parent = GetParent(h);
+        if matches!(m, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_LBUTTONDBLCLK) {
+            SetFocus(h);
+            let mut state: LVITEMW = std::mem::zeroed();
+            state.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+            put(h, LVM_SETITEMSTATE, usize::MAX, &state as *const _ as isize);
+            redraw_row(h, ROWHOT.with(|hot| hot[pane].replace(-1)));
+            if NAMEHOVER.with(|hover| hover[pane].replace(None).is_some()) {
+                hide_name_tail(h);
+                InvalidateRect(h, ptr::null(), 0);
+            }
+        }
+        if m == WM_LBUTTONDBLCLK { PostMessageW(parent, WM_NAV, 4 | (pane << 16), 0); }
+        if m == WM_RBUTTONUP { in_pane(pane, || if !is_pc(&cur_dir()) { bg_menu(parent); }); }
         return 0;
     }
     if matches!(m, WM_CHAR | WM_IME_CHAR) && wp >= 33 && wp != 127
@@ -846,8 +864,13 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         // hover row for list_draw
         let mut ht: LVHITTESTINFO = std::mem::zeroed();
         ht.pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
-        let i = SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
+        let mut i = SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
         let pane = usize::from(workspace::is_right(h));
+        if i >= 0 && !desk() && put(h, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize
+            && pane_for_list(h).is_some() && hits_row_whitespace(h, pane, lp)
+        {
+            i = -1;
+        }
         let hint = usize::try_from(i).ok().filter(|row| !desk()
             && NAME_REGIONS.with_borrow(|regions| regions[pane].get(row).is_some_and(|r|
                 (r.left..r.right).contains(&ht.pt.x) && (r.top..r.bottom).contains(&ht.pt.y))));
