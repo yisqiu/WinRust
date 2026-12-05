@@ -231,6 +231,8 @@ unsafe extern "system" fn pairs_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
     0
 }
 
+thread_local! { static RESIZE_QUEUED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
 unsafe extern "system" fn splitter(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let owner = GetParent(h);
     match msg {
@@ -266,6 +268,11 @@ unsafe extern "system" fn splitter(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             }
             0
         }
+        WM_APP => {
+            RESIZE_QUEUED.with(|queued| queued.set(false));
+            relayout(owner);
+            0
+        }
         WM_MOUSEMOVE if GetCapture() == h => {
             track_splitter(h);
             let mut p: POINT = std::mem::zeroed();
@@ -286,7 +293,12 @@ unsafe extern "system" fn splitter(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                             std::mem::replace(&mut w.left_share, next) != next
                         }
                     });
-                    if changed == Some(true) { relayout(owner); }
+                    if changed == Some(true) && !RESIZE_QUEUED.replace(true) {
+                        if PostMessageW(h, WM_APP, 0, 0) == 0 {
+                            RESIZE_QUEUED.set(false);
+                            relayout(owner);
+                        }
+                    }
                 }
             }
             0
@@ -519,7 +531,7 @@ pub unsafe fn layout(cw: i32, ch: i32) -> bool {
     let l = frames[0];
     ui::layout_children_at(l.left + inset, l.top + inset,
         l.right - l.left - 2 * inset, l.bottom - l.top - 2 * inset, false);
-    let move_to = |h, x, y, w: i32, ht: i32| { MoveWindow(h, x, y, w.max(0), ht.max(0), 1); };
+    let move_to = |h, x, y, w: i32, ht: i32| { SetWindowPos(h, ptr::null_mut(), x, y, w.max(0), ht.max(0), SWP_NOZORDER | SWP_NOACTIVATE); };
     let button_width = ui::sc(44);
     let buttons_left = cw - 3 * button_width;
     move_to(pairs, margin, 0, buttons_left - margin - ui::sc(36), top);
@@ -534,9 +546,15 @@ pub unsafe fn layout(cw: i32, ch: i32) -> bool {
     ui::fit_columns(right);
     let rail_top = top + inset;
     let grip = ui::sc(6);
-    SetWindowPos(bars[0], ptr::null_mut(), left + grip, rail_top, (middle - 2 * grip).max(0), (split - rail_top).max(0), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    let dragging = with(|w| w.resizing.is_some()).unwrap_or(false);
+    let rail_flags = SWP_NOZORDER | SWP_NOACTIVATE | if dragging { 0 } else { SWP_NOCOPYBITS };
+    SetWindowPos(bars[0], ptr::null_mut(), left + grip, rail_top, (middle - 2 * grip).max(0), (split - rail_top).max(0), rail_flags);
     use windows_sys::Win32::Graphics::Gdi::{RedrawWindow, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW};
-    RedrawWindow(bars[0], ptr::null(), ptr::null_mut(), RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW);
+    if dragging {
+        InvalidateRect(bars[0], ptr::null(), 0);
+    } else {
+        RedrawWindow(bars[0], ptr::null(), ptr::null_mut(), RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW);
+    }
     for (grip_hwnd, px) in splitters.into_iter().zip([left, x - grip]) {
         SetWindowPos(grip_hwnd, HWND_TOP, px, top + ui::sc(10), grip, (split - top - margin - ui::sc(20)).max(0), SWP_NOACTIVATE);
     }
