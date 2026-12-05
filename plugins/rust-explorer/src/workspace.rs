@@ -115,7 +115,49 @@ unsafe fn track_splitter(h: HWND) {
 const WM_FIT_RAIL: u32 = WM_APP + 80;
 thread_local! { static RAIL_FIT_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
+thread_local! {
+    static RAIL_PRESS: std::cell::Cell<Option<(HWND, usize, i32, i32, bool)>> = const { std::cell::Cell::new(None) };
+}
+
 unsafe extern "system" fn rail_mouse(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    let local = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
+    if matches!(m, WM_CAPTURECHANGED | WM_CANCELMODE | WM_NCDESTROY) {
+        if RAIL_PRESS.get().is_some_and(|p| p.0 == h) { RAIL_PRESS.set(None); }
+        if m == WM_CANCELMODE && GetCapture() == h { ReleaseCapture(); }
+    }
+    if m == WM_LBUTTONDOWN {
+        let mut hit: LVHITTESTINFO = std::mem::zeroed();
+        hit.pt = local;
+        let row = usize::try_from(put(h, LVM_HITTEST, 0, &mut hit as *mut _ as isize)).ok();
+        if let Some(row) = row && with(|w| matches!(w.rail_rows.get(row), Some(RailRow::History(_) | RailRow::Place(_)))).unwrap_or(false) {
+            SetFocus(h);
+            let mut selected = LVITEMW { state: LVIS_SELECTED | LVIS_FOCUSED, stateMask: LVIS_SELECTED | LVIS_FOCUSED, ..std::mem::zeroed() };
+            put(h, LVM_SETITEMSTATE, row, &mut selected as *mut _ as isize);
+            RAIL_PRESS.set(Some((h, row, local.x, local.y, false)));
+            SetCapture(h);
+            return 0;
+        }
+    }
+    if let Some((owner, row, x, y, moved)) = RAIL_PRESS.get().filter(|p| p.0 == h) {
+        let dragged = moved || (local.x - x).abs().max((local.y - y).abs()) >= ui::sc(5).max(1);
+        if m == WM_MOUSEMOVE {
+            RAIL_PRESS.set(Some((owner, row, x, y, dragged)));
+            if dragged { ui::hide_name_tail(h); return 0; }
+        } else if m == WM_LBUTTONUP {
+            RAIL_PRESS.set(None);
+            if GetCapture() == h { ReleaseCapture(); }
+            let mut screen = local;
+            windows_sys::Win32::Graphics::Gdi::ClientToScreen(h, &mut screen);
+            if dragged {
+                let mut bounds: RECT = std::mem::zeroed();
+                if GetClientRect(h, &mut bounds) != 0 && windows_sys::Win32::Graphics::Gdi::PtInRect(&bounds, local) != 0 {
+                    reorder_rail_at(GetParent(h), h, row, screen);
+                }
+            } else if hit_shelf(h, 0, screen).0 == Some(row) { open_shortcut(GetParent(h), 0, row, false); }
+            return 0;
+        }
+    }
+
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent};
     if m == WM_FIT_RAIL {
         ui::fit_rail_columns(h);
@@ -2528,15 +2570,19 @@ unsafe fn hit_shelf(target: HWND, shelf: usize, screen: POINT) -> (Option<usize>
     (usize::try_from(row).ok(), after)
 }
 
+unsafe fn reorder_rail_at(h: HWND, rail: HWND, row: usize, pt: POINT) {
+    let (target_row, after) = hit_shelf(rail, 0, pt);
+    let Some((mut keys, group)) = with(|w| (w.rail_rows.iter().filter_map(rail_row_key).collect(), w.group[0])) else { return };
+    if reorder_rail_keys(&mut keys, row, target_row, after) && save_pref(h, &rail_order_key(group), &keys.join("\n")) {
+        refresh_rail();
+    }
+}
+
 unsafe fn reorder_at(h: HWND, shelf: usize, row: usize, pt: POINT) {
     let target = WindowFromPoint(pt);
     let Some(dest) = shelf_of(target) else { return };
     if shelf == 0 && dest == 0 {
-        let (target_row, after) = hit_shelf(target, shelf, pt);
-        let Some((mut keys, group)) = with(|w| (w.rail_rows.iter().filter_map(rail_row_key).collect(), w.group[0])) else { return };
-        if reorder_rail_keys(&mut keys, row, target_row, after) && save_pref(h, &rail_order_key(group), &keys.join("\n")) {
-            refresh_rail();
-        }
+        reorder_rail_at(h, target, row, pt);
         return;
     }
     let Some(entry) = shortcut(shelf, row) else { return };
