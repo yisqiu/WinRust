@@ -17,6 +17,10 @@ path = "src/selection.rs"
 name = "update-manifest"
 path = "src/update/manifest.rs"
 [[test]]
+name = "custom-update-hold"
+path = "src/update/custom_pin.rs"
+
+[[test]]
 name = "update-swap"
 path = "src/update/swap.rs"
 

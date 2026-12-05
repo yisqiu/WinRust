@@ -7,6 +7,7 @@
 //! and the new one is used from the program's next start (sign-in, reboot, or when rs-shell restarts it).
 use crate::*;
 mod manifest;
+mod custom_pin;
 mod swap;
 use manifest::{sha256_hex, verify, ver};
 use swap::swap_all;
@@ -69,8 +70,9 @@ pub(crate) fn autoupdate() -> Result<String, String> {
     let work = home().join("update"); // under Program Files: a normal user cannot swap a file between check and copy
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    let r = check(&work);
-    let own = from_self(&work);
+    let custom = custom_index_installed();
+    let r = check(&work, custom);
+    let own = from_self(&work, custom);
     let _ = fs::remove_dir_all(&work);
     for r in [&r, &own] {
         match r {
@@ -86,10 +88,24 @@ pub(crate) fn autoupdate() -> Result<String, String> {
     r.and(own)
 }
 
+/// The upstream updater must not replace a running custom service with a
+/// binary that only supports the old scheduled-task command line. Keep
+/// this updater, matching clients and local shell UI intact while that
+/// SCM installation exists; continue upstream updates for other plugins.
+fn custom_index_installed() -> bool {
+    let rs = prog_dir().join("rs.exe");
+    let exe = rs.to_string_lossy();
+    ('A'..='Z').any(|drive| {
+        let key = svc_key(&format!("rs-search-{drive}"));
+        winrust_common::reg::get_text(&key, "ImagePath")
+            .is_some_and(|image| custom_pin::owns_index_service(&image, &exe, drive))
+    })
+}
+
 /// A release may ship WinRust.exe alone (the plugins ride inside it). Once the auto-updater has put such a release in
 /// (version.txt is this copy's own version), this copy replaces installed plugins that differ from the ones it carries,
 /// once per version (plugins.txt). A plugin updated by hand afterwards (`update`, a dev build) is left alone.
-fn from_self(work: &Path) -> Result<String, String> {
+fn from_self(work: &Path, custom: bool) -> Result<String, String> {
     let own = format!("v{}", env!("CARGO_PKG_VERSION"));
     let read = |f: &str| fs::read_to_string(home().join(f)).map(|s| s.trim().to_string()).unwrap_or_default();
     let me = env::current_exe().ok().and_then(|p| p.canonicalize().ok());
@@ -98,6 +114,7 @@ fn from_self(work: &Path) -> Result<String, String> {
     }
     let (mut done, mut errs) = (vec![], vec![]);
     for (name, bytes) in PAYLOAD.iter() {
+        if custom_pin::held(custom, name) { continue; }
         let sha = sha256_hex(bytes);
         let stale: Vec<PathBuf> = targets(name).into_iter().filter(|t| fs::read(t).is_ok_and(|b| sha256_hex(&b) != sha)).collect();
         if stale.is_empty() {
@@ -140,7 +157,7 @@ pub(crate) fn look_for_update() -> Option<String> {
     r
 }
 
-fn check(work: &Path) -> Result<String, String> {
+fn check(work: &Path, custom: bool) -> Result<String, String> {
     let (mt, ms) = (work.join("manifest.txt"), work.join("manifest.sig"));
     fetch(&format!("{BASE}/latest/download/manifest.txt"), &mt)?;
     fetch(&format!("{BASE}/latest/download/manifest.sig"), &ms)?;
@@ -161,6 +178,7 @@ fn check(work: &Path) -> Result<String, String> {
     }
     let (mut done, mut errs) = (vec![], vec![]);
     for (sha, name) in &m.files {
+        if custom_pin::held(custom, name) { continue; }
         let stale: Vec<PathBuf> = targets(name).into_iter().filter(|t| fs::read(t).is_ok_and(|b| sha256_hex(&b) != *sha)).collect();
         if stale.is_empty() {
             continue; // not installed, or already this version
